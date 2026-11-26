@@ -131,7 +131,7 @@ public sealed class TransactionalOutboxMiddlewareInboxCharacterizationTests : IA
         IInboxStore store = CreateStore(kind);
         Guid messageId = Guid.NewGuid();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (await store.TryLockAsync(messageId, EndpointName, TimeSpan.FromMinutes(5), ct)).Should().BeTrue();
+        (await store.TryLockAsync(messageId, EndpointName, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired).Should().BeTrue();
         TransactionalOutboxMiddleware middleware = CreateMiddleware(store);
         MessageContext context = CreateContext(messageId);
         int handlerCalls = 0;
@@ -211,7 +211,7 @@ public sealed class TransactionalOutboxMiddlewareInboxCharacterizationTests : IA
         IInboxStore store = CreateStore(kind);
         Guid messageId = Guid.NewGuid();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (await store.TryLockAsync(messageId, EndpointName, TimeSpan.FromMinutes(-1), ct)).Should().BeTrue();
+        (await store.TryLockAsync(messageId, EndpointName, TimeSpan.FromMinutes(-1), ct) == InboxLockResult.Acquired).Should().BeTrue();
         TransactionalOutboxMiddleware middleware = CreateMiddleware(store);
         MessageContext context = CreateContext(messageId);
         int handlerCalls = 0;
@@ -229,7 +229,7 @@ public sealed class TransactionalOutboxMiddlewareInboxCharacterizationTests : IA
         }
         else
         {
-            (await store.TryLockAsync(messageId, EndpointName, TimeSpan.FromMinutes(-1), ct))
+            (await store.TryLockAsync(messageId, EndpointName, TimeSpan.FromMinutes(-1), ct) == InboxLockResult.Acquired)
                 .Should().BeFalse("the in-memory entry was marked processed by the middleware");
         }
     }

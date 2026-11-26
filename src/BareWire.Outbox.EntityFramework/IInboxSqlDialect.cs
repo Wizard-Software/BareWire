@@ -40,7 +40,7 @@ public interface IInboxSqlDialect
 
     /// <summary>
     /// Returns a parameterized UPDATE that atomically re-acquires an EXISTING inbox lock only when
-    /// it is expired (<c>ExpiresAt &lt; now</c>) AND unprocessed (<c>ProcessedAt IS NULL</c>). The
+    /// it is expired (<c>ExpiresAt &lt;= now</c>) AND unprocessed (<c>ProcessedAt IS NULL</c>). The
     /// caller treats a rows-affected count of <c>1</c> as a successful re-lock and <c>0</c> as "lost
     /// the race / not eligible". Evaluating the predicate inside a single UPDATE statement makes the
     /// re-lock atomic: concurrent workers racing on the same expired row contend on the row lock, so
@@ -48,7 +48,7 @@ public interface IInboxSqlDialect
     /// </summary>
     /// <param name="messageId">The inbox message identifier (composite key part).</param>
     /// <param name="consumerType">The consumer type (composite key part).</param>
-    /// <param name="now">The current UTC time used for the <c>ExpiresAt &lt; now</c> expiry check.</param>
+    /// <param name="now">The current UTC time used for the <c>ExpiresAt &lt;= now</c> expiry check.</param>
     /// <param name="newExpiresAt">The new expiry to set on a successful re-lock.</param>
     /// <remarks>
     /// The default implementation targets ANSI SQL with double-quoted identifiers (PostgreSQL /
@@ -65,7 +65,7 @@ public interface IInboxSqlDialect
             SET "ExpiresAt" = {newExpiresAt}
             WHERE "MessageId" = {messageId}
               AND "ConsumerType" = {consumerType}
-              AND "ExpiresAt" < {now}
+              AND "ExpiresAt" <= {now}
               AND "ProcessedAt" IS NULL
             """;
 }

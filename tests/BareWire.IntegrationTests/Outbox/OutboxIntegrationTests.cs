@@ -369,7 +369,7 @@ public sealed class EfCoreInboxStoreTests : IAsyncLifetime
             messageId,
             "OrderConsumer",
             TimeSpan.FromMinutes(5),
-            CancellationToken.None);
+            CancellationToken.None) == InboxLockResult.Acquired;
 
         // Assert
         result.Should().BeTrue();
@@ -383,7 +383,7 @@ public sealed class EfCoreInboxStoreTests : IAsyncLifetime
         const string consumerType = "OrderConsumer";
 
         // First lock — must succeed
-        bool first = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None);
+        bool first = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None) == InboxLockResult.Acquired;
         first.Should().BeTrue();
 
         // Recreate the store with a fresh DbContext on the same connection to avoid
@@ -396,7 +396,7 @@ public sealed class EfCoreInboxStoreTests : IAsyncLifetime
         _store = new EfCoreInboxStore(_dbContext, new PostgresInboxSqlDialect());
 
         // Act — duplicate attempt with the same (MessageId, ConsumerType) key
-        bool second = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None);
+        bool second = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None) == InboxLockResult.Acquired;
 
         // Assert
         second.Should().BeFalse();
@@ -410,7 +410,7 @@ public sealed class EfCoreInboxStoreTests : IAsyncLifetime
         const string consumerType = "PaymentConsumer";
 
         // First lock — succeeds
-        bool first = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None);
+        bool first = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None) == InboxLockResult.Acquired;
         first.Should().BeTrue();
 
         // Manually expire the lock by backdating ExpiresAt via raw SQL
@@ -421,7 +421,7 @@ public sealed class EfCoreInboxStoreTests : IAsyncLifetime
         _dbContext.ChangeTracker.Clear();
 
         // Act — should reacquire the expired lock
-        bool reacquired = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None);
+        bool reacquired = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None) == InboxLockResult.Acquired;
 
         // Assert
         reacquired.Should().BeTrue();
@@ -435,7 +435,7 @@ public sealed class EfCoreInboxStoreTests : IAsyncLifetime
         const string consumerType = "AuditConsumer";
 
         // First lock — succeeds
-        bool first = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None);
+        bool first = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None) == InboxLockResult.Acquired;
         first.Should().BeTrue();
 
         // Backdate ExpiresAt AND set ProcessedAt via raw SQL — simulates a successfully processed message
@@ -448,7 +448,7 @@ public sealed class EfCoreInboxStoreTests : IAsyncLifetime
         _dbContext.ChangeTracker.Clear();
 
         // Act — attempt to re-lock an expired but already-processed entry
-        bool relocked = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None);
+        bool relocked = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None) == InboxLockResult.Acquired;
 
         // Assert — must be denied: processed entries are permanently locked
         relocked.Should().BeFalse("a processed inbox entry must never be re-locked even after its lock expires");
@@ -461,7 +461,7 @@ public sealed class EfCoreInboxStoreTests : IAsyncLifetime
         Guid messageId = Guid.NewGuid();
         const string consumerType = "CleanupConsumer";
 
-        bool locked = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None);
+        bool locked = await _store.TryLockAsync(messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None) == InboxLockResult.Acquired;
         locked.Should().BeTrue();
 
         DateTimeOffset ancientExpiry = DateTimeOffset.UtcNow - TimeSpan.FromDays(10);

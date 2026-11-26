@@ -34,7 +34,7 @@ internal sealed partial class InboxFilter
     /// Tries to acquire the inbox lock for <paramref name="messageId"/> and <paramref name="consumerType"/>,
     /// recording a detected duplicate under <paramref name="metricConsumerTag"/> — a bounded identifier
     /// chosen by the caller, so a producer-controlled value used for deduplication never becomes a
-    /// metric tag.
+    /// metric tag. Returns <see langword="true"/> only when the lock was acquired.
     /// </summary>
     internal async ValueTask<bool> TryLockAsync(
         Guid messageId,
@@ -45,17 +45,48 @@ internal sealed partial class InboxFilter
         ArgumentNullException.ThrowIfNull(consumerType);
         ArgumentNullException.ThrowIfNull(metricConsumerTag);
 
-        bool acquired = await _store
+        InboxLockResult result = await _store
             .TryLockAsync(messageId, consumerType, _options.InboxLockTimeout, cancellationToken)
             .ConfigureAwait(false);
 
-        if (!acquired)
+        RecordIfNotAcquired(messageId, result, metricConsumerTag);
+
+        return result == InboxLockResult.Acquired;
+    }
+
+    /// <summary>
+    /// Like <see cref="TryLockAsync(Guid, string, string, CancellationToken)"/> but returns the store's
+    /// classification. Only <see cref="InboxLockResult.Acquired"/> permits processing; any other value,
+    /// including <c>default</c> (0) or an undefined value, means no lock was obtained and is recorded
+    /// as a duplicate.
+    /// </summary>
+    internal async ValueTask<InboxLockResult> TryLockWithResultAsync(
+        Guid messageId,
+        string consumerType,
+        string metricConsumerTag,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(consumerType);
+        ArgumentNullException.ThrowIfNull(metricConsumerTag);
+
+        InboxLockResult result = await _store
+            .TryLockAsync(messageId, consumerType, _options.InboxLockTimeout, cancellationToken)
+            .ConfigureAwait(false);
+
+        RecordIfNotAcquired(messageId, result, metricConsumerTag);
+
+        return result;
+    }
+
+    private void RecordIfNotAcquired(Guid messageId, InboxLockResult result, string metricConsumerTag)
+    {
+        if (result == InboxLockResult.Acquired)
         {
-            InboxFilterLogMessages.DuplicateMessageSkipped(_logger, messageId);
-            _diagnostics?.DuplicateDetected(metricConsumerTag);
+            return;
         }
 
-        return acquired;
+        InboxFilterLogMessages.DuplicateMessageSkipped(_logger, messageId, result);
+        _diagnostics?.DuplicateDetected(metricConsumerTag);
     }
 
     internal async ValueTask MarkProcessedAsync(
@@ -72,8 +103,9 @@ internal static partial class InboxFilterLogMessages
 {
     [LoggerMessage(
         Level = LogLevel.Information,
-        Message = "Duplicate message {MessageId} skipped — lock already held")]
+        Message = "Duplicate message {MessageId} skipped — inbox lock result {LockResult}")]
     internal static partial void DuplicateMessageSkipped(
         ILogger logger,
-        Guid messageId);
+        Guid messageId,
+        InboxLockResult lockResult);
 }

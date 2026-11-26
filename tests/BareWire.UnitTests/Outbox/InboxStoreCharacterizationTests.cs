@@ -84,7 +84,7 @@ public sealed class InboxStoreCharacterizationTests : IAsyncLifetime
         CancellationToken ct = TestContext.Current.CancellationToken;
 
         // Act
-        bool acquired = await store.TryLockAsync(Guid.NewGuid(), ConsumerType, TimeSpan.FromMinutes(5), ct);
+        bool acquired = await store.TryLockAsync(Guid.NewGuid(), ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired;
 
         // Assert
         acquired.Should().BeTrue("no entry exists for the message yet");
@@ -98,10 +98,10 @@ public sealed class InboxStoreCharacterizationTests : IAsyncLifetime
         IInboxStore store = CreateStore(kind);
         Guid messageId = Guid.NewGuid();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct)).Should().BeTrue();
+        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired).Should().BeTrue();
 
         // Act
-        bool second = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct);
+        bool second = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired;
 
         // Assert
         second.Should().BeFalse("an active, unprocessed lock is held by the first attempt");
@@ -115,10 +115,10 @@ public sealed class InboxStoreCharacterizationTests : IAsyncLifetime
         IInboxStore store = CreateStore(kind);
         Guid messageId = Guid.NewGuid();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(-1), ct)).Should().BeTrue();
+        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(-1), ct) == InboxLockResult.Acquired).Should().BeTrue();
 
         // Act
-        bool reLocked = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct);
+        bool reLocked = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired;
 
         // Assert
         reLocked.Should().BeTrue("an expired, unprocessed claim may be taken over by a new attempt");
@@ -132,10 +132,10 @@ public sealed class InboxStoreCharacterizationTests : IAsyncLifetime
         IInboxStore store = CreateStore(kind);
         Guid messageId = Guid.NewGuid();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(1), ct)).Should().BeTrue();
+        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(1), ct) == InboxLockResult.Acquired).Should().BeTrue();
 
         // Act
-        bool second = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct);
+        bool second = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired;
 
         // Assert
         second.Should().BeFalse("a claim that expires in the future is still active");
@@ -149,11 +149,11 @@ public sealed class InboxStoreCharacterizationTests : IAsyncLifetime
         IInboxStore store = CreateStore(kind);
         Guid messageId = Guid.NewGuid();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(-1), ct)).Should().BeTrue();
-        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct)).Should().BeTrue();
+        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(-1), ct) == InboxLockResult.Acquired).Should().BeTrue();
+        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired).Should().BeTrue();
 
         // Act
-        bool third = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct);
+        bool third = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired;
 
         // Assert
         third.Should().BeFalse("the re-lock replaced the expired claim with a fresh, active one");
@@ -167,11 +167,11 @@ public sealed class InboxStoreCharacterizationTests : IAsyncLifetime
         IInboxStore store = CreateStore(kind);
         Guid messageId = Guid.NewGuid();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(-1), ct)).Should().BeTrue();
+        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(-1), ct) == InboxLockResult.Acquired).Should().BeTrue();
         await store.MarkProcessedAsync(messageId, ConsumerType, ct);
 
         // Act
-        bool reLocked = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct);
+        bool reLocked = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired;
 
         // Assert
         reLocked.Should().BeFalse("a processed entry is recognised even after its claim has expired");
@@ -189,11 +189,11 @@ public sealed class InboxStoreCharacterizationTests : IAsyncLifetime
         IInboxStore store = CreateStore(kind);
         Guid messageId = Guid.NewGuid();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct)).Should().BeTrue();
+        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired).Should().BeTrue();
         await store.MarkProcessedAsync(messageId, ConsumerType, ct);
 
         // Act
-        bool second = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct);
+        bool second = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired;
 
         // Assert
         second.Should().BeFalse("the entry is processed and its claim is still active");
@@ -211,10 +211,10 @@ public sealed class InboxStoreCharacterizationTests : IAsyncLifetime
         IInboxStore store = CreateStore(kind);
         Guid messageId = Guid.NewGuid();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (await store.TryLockAsync(messageId, "a", TimeSpan.FromMinutes(5), ct)).Should().BeTrue();
+        (await store.TryLockAsync(messageId, "a", TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired).Should().BeTrue();
 
         // Act
-        bool other = await store.TryLockAsync(messageId, "b", TimeSpan.FromMinutes(5), ct);
+        bool other = await store.TryLockAsync(messageId, "b", TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired;
 
         // Assert
         other.Should().BeTrue("the lock key is the pair of message id and consumer type");
@@ -227,10 +227,10 @@ public sealed class InboxStoreCharacterizationTests : IAsyncLifetime
         IInboxStore store = CreateStore(InMemory);
         Guid messageId = Guid.NewGuid();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.Zero, ct)).Should().BeTrue();
+        (await store.TryLockAsync(messageId, ConsumerType, TimeSpan.Zero, ct) == InboxLockResult.Acquired).Should().BeTrue();
 
         // Act
-        bool reLocked = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct);
+        bool reLocked = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired;
 
         // Assert
         // The second call reads a later clock value, so this pins the side after the boundary, not equality.
@@ -247,7 +247,7 @@ public sealed class InboxStoreCharacterizationTests : IAsyncLifetime
         await store.MarkProcessedAsync(messageId, ConsumerType, ct);
 
         // Act
-        bool acquired = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct);
+        bool acquired = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired;
 
         // Assert
         acquired.Should().BeFalse("the in-memory store creates a processed entry when none exists");
@@ -263,7 +263,7 @@ public sealed class InboxStoreCharacterizationTests : IAsyncLifetime
         await store.MarkProcessedAsync(messageId, ConsumerType, ct);
 
         // Act
-        bool acquired = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct);
+        bool acquired = await store.TryLockAsync(messageId, ConsumerType, TimeSpan.FromMinutes(5), ct) == InboxLockResult.Acquired;
 
         // Assert
         acquired.Should().BeTrue("the EF Core store updates no row when none exists, so the later lock inserts one");

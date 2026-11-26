@@ -28,7 +28,7 @@ internal sealed class PostgresInboxSqlDialect : IInboxSqlDialect
             SET "ExpiresAt" = {newExpiresAt}
             WHERE "MessageId" = {messageId}
               AND "ConsumerType" = {consumerType}
-              AND "ExpiresAt" < {now}
+              AND "ExpiresAt" <= {now}
               AND "ProcessedAt" IS NULL
             """;
 }

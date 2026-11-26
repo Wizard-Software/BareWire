@@ -29,7 +29,7 @@ public sealed class InboxFilterTests
         var messageId = Guid.NewGuid();
         _store
             .TryLockAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
-            .Returns(ci => ValueTask.FromResult(true));
+            .Returns(ci => ValueTask.FromResult(InboxLockResult.Acquired));
 
         // Act
         bool result = await _sut.TryLockAsync(messageId, "TestConsumer", CancellationToken.None);
@@ -45,7 +45,7 @@ public sealed class InboxFilterTests
         var messageId = Guid.NewGuid();
         _store
             .TryLockAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
-            .Returns(ci => ValueTask.FromResult(false));
+            .Returns(ci => ValueTask.FromResult(InboxLockResult.ActiveClaim));
 
         // Act
         bool result = await _sut.TryLockAsync(messageId, "TestConsumer", CancellationToken.None);
@@ -61,7 +61,7 @@ public sealed class InboxFilterTests
         var messageId = Guid.NewGuid();
         _store
             .TryLockAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
-            .Returns(ci => ValueTask.FromResult(true));
+            .Returns(ci => ValueTask.FromResult(InboxLockResult.Acquired));
 
         // Act
         bool result = await _sut.TryLockAsync(messageId, "TestConsumer", CancellationToken.None);
@@ -78,7 +78,7 @@ public sealed class InboxFilterTests
         var secondId = Guid.NewGuid();
         _store
             .TryLockAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
-            .Returns(ci => ValueTask.FromResult(true));
+            .Returns(ci => ValueTask.FromResult(InboxLockResult.Acquired));
 
         // Act
         bool firstResult = await _sut.TryLockAsync(firstId, "TestConsumer", CancellationToken.None);
