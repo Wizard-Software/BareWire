@@ -7,6 +7,9 @@ namespace BareWire.Transport.RabbitMQ;
 
 internal sealed partial class RabbitMqTransportAdapter
 {
+    // Upper bound for the broker confirm of the parked re-publication. Internal on purpose: not a public option.
+    private static readonly TimeSpan DurableParkConfirmTimeout = TimeSpan.FromSeconds(30);
+
     /// <inheritdoc cref="IDurableParkSettlement.ParkHeadDurablyAsync"/>
     public async Task<DurableSettlementResult> ParkHeadDurablyAsync(
         InboundMessage message,
@@ -22,7 +25,14 @@ internal sealed partial class RabbitMqTransportAdapter
             return new DurableSettlementResult(false, "consumer channel not found");
         }
 
-        // Create an ephemeral publisher-confirm-enabled channel for the re-publication.
+        // Parking does not connect on its own: when consumption never connected there is nothing to park from.
+        if (Volatile.Read(ref _connection) is null)
+        {
+            return new DurableSettlementResult(false, "channel unavailable");
+        }
+
+        // Create an ephemeral publisher-confirm-enabled channel for the re-publication, on the publish
+        // connection (the ACK below stays on the consumer channel: that is settlement, not publication).
         // Confirmations AND tracking are both required: the publish core relies on the client
         // correlating broker nacks and basic.return responses (mandatory=true, no bound queue)
         // with the publish and reporting them as failures.
@@ -33,13 +43,19 @@ internal sealed partial class RabbitMqTransportAdapter
                 publisherConfirmationsEnabled: true,
                 publisherConfirmationTrackingEnabled: true);
 
-            confirmChannel = await _connection!
+            IConnection publishConnection = await EnsurePublishConnectedAsync(boundOpen: true, cancellationToken)
+                .ConfigureAwait(false);
+
+            confirmChannel = await publishConnection
                 .CreateChannelAsync(channelOptions, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // Channel-max exhausted or connection-level failure — failed-settle, not crash.
+            // Channel-max exhausted, the publish connection could not be opened within the limit, or a
+            // connection-level failure — failed-settle, not crash. Only the exchange name and the exception type
+            // are logged (never message content or the connection string).
+            LogDurableParkChannelUnavailable(deadLetterExchange, ex.GetType().Name);
             return new DurableSettlementResult(false, "channel unavailable");
         }
 
@@ -58,16 +74,21 @@ internal sealed partial class RabbitMqTransportAdapter
             // Single-segment fast-path is zero-copy; multi-segment allocates (park is not hot-path).
             ReadOnlyMemory<byte> body = FlattenBody(message.Body);
 
-            // The park has no confirm timeout: no timeout token is passed.
+            // The confirm is bounded by DurableParkConfirmTimeout (linked to the caller's token): a confirm that
+            // never arrives ends as TimedOut and the head stays unacknowledged.
             // The core publishes mandatory so an unroutable dead-letter exchange is reported as a
             // return instead of a false durable-ack that would break the durable-park invariant.
+            using var confirmTimeout = new CancellationTokenSource(DurableParkConfirmTimeout, _timeProvider);
+            using var confirmLinked = CancellationTokenSource.CreateLinkedTokenSource(
+                confirmTimeout.Token, cancellationToken);
+
             outcome = await ConfirmedPublisher.PublishAsync(
                 confirmChannel,
                 deadLetterExchange,
                 deadLetterRoutingKey,
                 props,
                 body,
-                confirmTimeoutToken: default,
+                confirmTimeoutToken: confirmLinked.Token,
                 cancellationToken).ConfigureAwait(false);
 
             // Logged here, before the confirm channel is closed, exactly as before the refactor.
@@ -127,6 +148,11 @@ internal sealed partial class RabbitMqTransportAdapter
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Durable park publish nack from broker for dead-letter exchange '{DeadLetterExchange}'.")]
     private partial void LogDurableParkNack(string deadLetterExchange);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "Durable park could not open a confirm channel for dead-letter exchange " +
+                  "'{DeadLetterExchange}' ({ExceptionType}); the head stays unacknowledged.")]
+    private partial void LogDurableParkChannelUnavailable(string deadLetterExchange, string exceptionType);
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Durable park message returned unrouted from dead-letter exchange '{DeadLetterExchange}'. " +

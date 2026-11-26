@@ -232,7 +232,7 @@ public sealed class RabbitMqTransportAdapterConnectionFactoryCharacterizationTes
     }
 
     [Fact]
-    public async Task EnsureConnectedAsync_Always_FactoryLeavesClientProvidedNameUnset()
+    public async Task EnsureConnectedAsync_Always_FactorySetsConsumeClientProvidedName()
     {
         // Arrange
         var options = new RabbitMqTransportOptions { ConnectionString = "amqp://guest:guest@rabbit.example:5672/" };
@@ -241,7 +241,7 @@ public sealed class RabbitMqTransportAdapterConnectionFactoryCharacterizationTes
         ConnectionFactory factory = await CaptureFactoryAsync(options);
 
         // Assert
-        factory.ClientProvidedName.Should().BeNull();
+        factory.ClientProvidedName.Should().Be("BareWire-consume");
     }
 
     [Fact]

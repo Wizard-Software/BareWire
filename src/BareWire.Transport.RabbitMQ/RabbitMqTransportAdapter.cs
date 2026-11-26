@@ -143,9 +143,12 @@ internal sealed partial class RabbitMqTransportAdapter
         ArgumentNullException.ThrowIfNull(messages);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
+        // Every publication goes over the publish connection; the consume connection is never used here.
+        IConnection publishConnection;
         try
         {
-            await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+            publishConnection = await EnsurePublishConnectedAsync(boundOpen: false, cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ObjectDisposedException)
         {
@@ -160,7 +163,7 @@ internal sealed partial class RabbitMqTransportAdapter
             publisherConfirmationsEnabled: true,
             publisherConfirmationTrackingEnabled: true);
 
-        IChannel channel = await _connection!
+        IChannel channel = await publishConnection
             .CreateChannelAsync(channelOptions, cancellationToken)
             .ConfigureAwait(false);
 
@@ -938,19 +941,49 @@ internal sealed partial class RabbitMqTransportAdapter
 
         _activeConsumers.Clear();
 
-        // Exactly one side closes a connection: this exchange, or the caller that created it after the disposed flag
-        // was set (see EnsureConnectedAsync). A connection that is still being created when this runs is therefore
-        // closed by that caller, possibly after DisposeAsync has returned; that close is bounded by the same
-        // limits as the one below.
+        // Exactly one side closes each connection: this exchange, or the caller that created it after the disposed
+        // flag was set (see EnsureConnectedAsync and EnsurePublishConnectedSlowAsync). A connection that is still
+        // being created when this runs is therefore closed by that caller, possibly after DisposeAsync has
+        // returned; that close is bounded by the same limits as the ones below. Both connections close in
+        // parallel together with the background closes already in progress (replaced and late publish
+        // connections), under one bound, so the worst case is one close step rather than their sum.
         IConnection? connection = Interlocked.Exchange(ref _connection, null);
+        IConnection? publishConnection = Interlocked.Exchange(ref _publishConnection, null);
+
+        var closes = new List<Task>(2 + _pendingConnectionCloses.Count);
         if (connection is not null)
         {
-            await CloseAndDisposeConnectionAsync(connection).ConfigureAwait(false);
+            closes.Add(CloseAndDisposeConnectionAsync(connection));
         }
 
-        // _connectionLock is intentionally not disposed: a SemaphoreSlim whose AvailableWaitHandle was never read
-        // holds no unmanaged resource, and disposing it under a holder or a waiter turns their Release or WaitAsync
-        // into an ObjectDisposedException. Waiters are woken by _disposeToken instead.
+        if (publishConnection is not null)
+        {
+            closes.Add(CloseAndDisposeConnectionAsync(publishConnection));
+        }
+
+        closes.AddRange(_pendingConnectionCloses.Keys);
+
+        if (closes.Count > 0)
+        {
+            try
+            {
+                await Task.WhenAll(closes).WaitAsync(PendingCloseWaitTimeout, _timeProvider).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                LogPendingCloseWaitTimedOut();
+            }
+            catch (Exception ex)
+            {
+                // The close helpers never throw; this is a backstop so the CTS below is still disposed.
+                LogConnectionCloseError(ex);
+            }
+        }
+
+        // _connectionLock and _publishConnectionLock are intentionally not disposed: a SemaphoreSlim whose
+        // AvailableWaitHandle was never read holds no unmanaged resource, and disposing it under a holder or a
+        // waiter turns their Release or WaitAsync into an ObjectDisposedException. Waiters are woken by
+        // _disposeToken instead.
         _disposeCts.Dispose();
     }
 
@@ -1018,33 +1051,8 @@ internal sealed partial class RabbitMqTransportAdapter
                 return;
             }
 
-            var uri = new Uri(_options.ConnectionString);
-
-            var factory = new ConnectionFactory
-            {
-                Uri = uri,
-                AutomaticRecoveryEnabled = _options.AutomaticRecoveryEnabled,
-                NetworkRecoveryInterval = _options.NetworkRecoveryInterval,
-            };
-
-            // Must follow the initializer: the Uri setter copies the URI user info into UserName/Password.
-            RabbitMqConnectionCredentials.ApplyOverrides(factory, _options);
-
-            if (_options.ConfigureTls is not null)
-            {
-                string serverName = uri.Host;
-                var tlsConfigurator = new RabbitMqTlsConfigurator();
-                _options.ConfigureTls(tlsConfigurator);
-                factory.Ssl = tlsConfigurator.Build(serverName);
-            }
-            else if (_options.SslOptions is not null)
-            {
-                factory.Ssl = _options.SslOptions;
-            }
-            else if (uri.Scheme.Equals("amqps", StringComparison.OrdinalIgnoreCase))
-            {
-                LogAmqpsWithoutTlsConfig();
-            }
+            // Built only now, after the lock and the IsOpen re-check, by the logic shared with the publish connection.
+            ConnectionFactory factory = BuildConnectionFactory(ConsumeConnectionName);
 
             IConnection connection;
             try
@@ -1058,8 +1066,7 @@ internal sealed partial class RabbitMqTransportAdapter
                 throw new ObjectDisposedException(GetType().FullName);
             }
 
-            connection.ConnectionShutdownAsync += OnConnectionShutdownAsync;
-            connection.RecoverySucceededAsync += OnRecoverySucceededAsync;
+            AttachConnectionLogging(connection, ConsumeConnectionName);
 
             // Publish, then re-check. Pairs with the CompareExchange on _disposed and the Interlocked.Exchange on
             // _connection in DisposeAsync: whichever side runs second takes the connection out of the field and
@@ -1083,18 +1090,6 @@ internal sealed partial class RabbitMqTransportAdapter
         }
     }
 
-    private Task OnConnectionShutdownAsync(object sender, ShutdownEventArgs args)
-    {
-        LogConnectionShutdown(args.Cause?.ToString() ?? "unknown", args.ReplyText ?? string.Empty);
-        return Task.CompletedTask;
-    }
-
-    private Task OnRecoverySucceededAsync(object sender, AsyncEventArgs args)
-    {
-        LogRecoverySucceeded();
-        return Task.CompletedTask;
-    }
-
     [LoggerMessage(Level = LogLevel.Information, Message = "RabbitMQ connection established to {Host}:{Port}.")]
     private partial void LogConnectionEstablished(string host, int port);
 
@@ -1105,11 +1100,13 @@ internal sealed partial class RabbitMqTransportAdapter
     private partial void LogTopologyDeployed(
         int exchangeCount, int queueCount, int queueBindingCount, int exchangeBindingCount);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "RabbitMQ connection shut down. Cause: {Cause}. ReplyText: {ReplyText}.")]
-    private partial void LogConnectionShutdown(string cause, string replyText);
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "RabbitMQ connection '{ConnectionName}' shut down. Cause: {Cause}. ReplyText: {ReplyText}.")]
+    private partial void LogConnectionShutdown(string connectionName, string cause, string replyText);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "RabbitMQ connection recovery succeeded.")]
-    private partial void LogRecoverySucceeded();
+    [LoggerMessage(Level = LogLevel.Information,
+        Message = "RabbitMQ connection '{ConnectionName}' recovery succeeded.")]
+    private partial void LogRecoverySucceeded(string connectionName);
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Cannot settle message {MessageId} ({Action}, delivery tag {DeliveryTag}): consumer channel " +
