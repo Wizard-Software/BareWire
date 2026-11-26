@@ -84,6 +84,14 @@ public sealed class EndpointBinding
     public Type? DeserializerOverrideType { get; init; }
 
     /// <summary>
+    /// Gets the optional, default-off (<see langword="null"/>) deferred configuration of delayed redelivery
+    /// (second-level retry) for this endpoint, expressed as an <see cref="Action{T}"/> over the public
+    /// <see cref="IDelayedRedeliveryConfigurator"/> fluent contract. <see langword="null"/> means the feature
+    /// is off for this endpoint. The core materializes the delegate at startup.
+    /// </summary>
+    public Action<IDelayedRedeliveryConfigurator>? ConfigureDelayedRedelivery { get; init; }
+
+    /// <summary>
     /// Creates a copy of this <see cref="EndpointBinding"/> with <see cref="Consumers"/> replaced by
     /// <paramref name="consumers"/> and every other <see langword="init"/>-only property preserved
     /// unchanged. Used by the core's start-up <c>ConsumerDefinition&lt;TConsumer&gt;</c> discovery to
@@ -107,6 +115,7 @@ public sealed class EndpointBinding
         DeadLetterRoutingKey = DeadLetterRoutingKey,
         SerializerOverrideType = SerializerOverrideType,
         DeserializerOverrideType = DeserializerOverrideType,
+        ConfigureDelayedRedelivery = ConfigureDelayedRedelivery,
     };
 
     /// <summary>
@@ -147,5 +156,6 @@ public sealed class EndpointBinding
         DeadLetterRoutingKey = DeadLetterRoutingKey,
         SerializerOverrideType = serializerOverrideType,
         DeserializerOverrideType = deserializerOverrideType,
+        ConfigureDelayedRedelivery = ConfigureDelayedRedelivery,
     };
 }

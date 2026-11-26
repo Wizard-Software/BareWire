@@ -26,6 +26,7 @@ public sealed class ArchitectureRuleTests
         "BareWire.FlowControl",
         "BareWire.Configuration",
         "BareWire.Buffers",
+        "BareWire.DelayedRedelivery",
     ];
 
     /// <summary>All six Transport packages — shared by every rule that must enumerate them.</summary>

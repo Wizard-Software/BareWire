@@ -149,6 +149,13 @@ internal sealed class CapturingReceiveEndpointConfigurator : IReceiveEndpointCon
     /// <inheritdoc />
     public void OrderedBy(Action<IConsumerOrderingConfigurator> configure) => throw Unsupported("OrderedBy(...)");
 
+    /// <inheritdoc />
+    public void UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        throw Unsupported("UseDelayedRedelivery(...)");
+    }
+
     private static NotSupportedException Unsupported(string member) => new(
         $"'{member}' cannot be configured from ConsumerDefinition<T>.Configure — it is an endpoint-level " +
         "registration/setting that a per-consumer definition cannot express. Configure it directly on the " +

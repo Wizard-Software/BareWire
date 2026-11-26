@@ -6,8 +6,23 @@ namespace BareWire.Abstractions.Configuration;
 /// delay, instead of being dead-lettered immediately.
 /// </summary>
 /// <remarks>
-/// Methods return the configurator so calls can be chained. Not calling <see cref="Intervals"/> leaves
-/// the interval schedule at its default.
+/// <para>
+/// Methods return the configurator so calls can be chained. There is no default schedule: a configuration
+/// without a call to <see cref="Intervals"/> has no delayed redelivery levels, and the bus refuses to start
+/// with a configuration error.
+/// </para>
+/// <para>
+/// A failure caused by a serialization error or an unknown payload is never redelivered later. This is
+/// decided by exception type: a <c>BareWireSerializationException</c> or <c>UnknownPayloadException</c>,
+/// thrown directly or wrapped in another exception (through its inner exception or inside an aggregate
+/// exception), is never eligible, wherever it originated (including consumer code), and no filter changes
+/// that. The search for a wrapped exception is bounded to a nesting depth of 8 and 32 inspected exceptions;
+/// beyond that limit the search stops and the failure is treated as not excluded (fail-open).
+/// </para>
+/// <para>
+/// <see cref="OperationCanceledException"/> gets no special treatment from the filters; to keep it out of
+/// delayed redelivery, call <c>Ignore&lt;OperationCanceledException&gt;()</c>.
+/// </para>
 /// </remarks>
 public interface IDelayedRedeliveryConfigurator
 {
@@ -21,7 +36,8 @@ public interface IDelayedRedeliveryConfigurator
 
     /// <summary>
     /// Restricts delayed redelivery to failures caused by <typeparamref name="TException"/> (or a type
-    /// derived from it). May be called more than once to accumulate exception types.
+    /// derived from it). The thrown exception is matched; its inner exceptions are not inspected. May be
+    /// called more than once to accumulate exception types.
     /// </summary>
     /// <typeparam name="TException">The exception type that triggers delayed redelivery.</typeparam>
     /// <returns>This configurator, for chaining.</returns>
@@ -29,7 +45,8 @@ public interface IDelayedRedeliveryConfigurator
 
     /// <summary>
     /// Excludes failures caused by <typeparamref name="TException"/> (or a type derived from it) from
-    /// delayed redelivery. May be called more than once to accumulate exception types.
+    /// delayed redelivery. The thrown exception is matched; its inner exceptions are not inspected. May be
+    /// called more than once to accumulate exception types.
     /// </summary>
     /// <typeparam name="TException">The exception type that bypasses delayed redelivery.</typeparam>
     /// <returns>This configurator, for chaining.</returns>

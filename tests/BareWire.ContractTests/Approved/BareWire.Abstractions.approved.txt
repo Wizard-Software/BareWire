@@ -208,6 +208,7 @@ namespace BareWire.Abstractions.Configuration
         public ConsumerRegistration(System.Type ConsumerType, System.Type MessageType, System.Collections.Generic.IReadOnlyList<string>? RoutingKeys = null, bool AcceptUntyped = false, bool UseMassTransitEnvelope = false, System.Action<BareWire.Abstractions.Configuration.IRetryConfigurator>? ConfigureRetry = null, int? PrefetchCount = default, int? ConcurrentMessageLimit = default) { }
         public bool AcceptUntyped { get; init; }
         public int? ConcurrentMessageLimit { get; init; }
+        public System.Action<BareWire.Abstractions.Configuration.IDelayedRedeliveryConfigurator>? ConfigureDelayedRedelivery { get; init; }
         public System.Action<BareWire.Abstractions.Configuration.IRetryConfigurator>? ConfigureRetry { get; init; }
         public System.Type ConsumerType { get; init; }
         public System.Type MessageType { get; init; }
@@ -219,6 +220,7 @@ namespace BareWire.Abstractions.Configuration
     {
         public EndpointBinding() { }
         public int ConcurrentMessageLimit { get; init; }
+        public System.Action<BareWire.Abstractions.Configuration.IDelayedRedeliveryConfigurator>? ConfigureDelayedRedelivery { get; init; }
         public System.Collections.Generic.IReadOnlyList<BareWire.Abstractions.Configuration.ConsumerRegistration> Consumers { get; init; }
         public string? DeadLetterExchange { get; init; }
         public string? DeadLetterRoutingKey { get; init; }
