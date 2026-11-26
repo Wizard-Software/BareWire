@@ -1,7 +1,7 @@
 using BareWire.Abstractions.Transport;
+using BareWire.Transport.RabbitMQ.Internal;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
-using RabbitMQ.Client.Exceptions;
 
 namespace BareWire.Transport.RabbitMQ;
 
@@ -22,11 +22,10 @@ internal sealed partial class RabbitMqTransportAdapter
             return new DurableSettlementResult(false, "consumer channel not found");
         }
 
-        // Create an ephemeral publisher-confirm–enabled channel for the re-publication.
-        // With PublisherConfirmationTrackingEnabled=true the client correlates basic.return
-        // responses (mandatory=true, no bound queue) with the publish sequence number and
-        // surfaces them as PublishException (IsReturn=true). Catching PublishException
-        // therefore handles both broker-nack and unroutable-mandatory paths (PERF-3).
+        // Create an ephemeral publisher-confirm-enabled channel for the re-publication.
+        // Confirmations AND tracking are both required: the publish core relies on the client
+        // correlating broker nacks and basic.return responses (mandatory=true, no bound queue)
+        // with the publish and reporting them as failures.
         IChannel confirmChannel;
         try
         {
@@ -44,6 +43,7 @@ internal sealed partial class RabbitMqTransportAdapter
             return new DurableSettlementResult(false, "channel unavailable");
         }
 
+        ConfirmedPublishOutcome outcome;
         try
         {
             (BasicProperties props, Dictionary<string, object?> amqpHeaders) =
@@ -58,34 +58,32 @@ internal sealed partial class RabbitMqTransportAdapter
             // Single-segment fast-path is zero-copy; multi-segment allocates (park is not hot-path).
             ReadOnlyMemory<byte> body = FlattenBody(message.Body);
 
-            // mandatory:true ensures the broker rejects (via basic.return surfaced as
-            // PublishException.IsReturn=true) if the dead-letter exchange has no bound queue,
-            // preventing a false durable-ack that would break the durable-park invariant.
-            await confirmChannel.BasicPublishAsync<BasicProperties>(
-                exchange: deadLetterExchange,
-                routingKey: deadLetterRoutingKey,
-                mandatory: true,
-                basicProperties: props,
-                body: body,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
-        catch (PublishException ex) when (ex.IsReturn)
-        {
-            // Broker returned the message — dead-letter exchange has no bound queue.
+            // The park has no confirm timeout: no timeout token is passed.
+            // The core publishes mandatory so an unroutable dead-letter exchange is reported as a
+            // return instead of a false durable-ack that would break the durable-park invariant.
+            outcome = await ConfirmedPublisher.PublishAsync(
+                confirmChannel,
+                deadLetterExchange,
+                deadLetterRoutingKey,
+                props,
+                body,
+                confirmTimeoutToken: default,
+                cancellationToken).ConfigureAwait(false);
+
+            // Logged here, before the confirm channel is closed, exactly as before the refactor.
             // SEC-2: log only the exchange name (config constant), never body/headers.
-            LogDurableParkMessageReturned(deadLetterExchange);
-            return new DurableSettlementResult(false, "message returned unrouted");
-        }
-        catch (PublishException)
-        {
-            // Broker sent a basic.nack — message was not durably stored.
-            // SEC-2: log only the exchange name, never body/headers.
-            LogDurableParkNack(deadLetterExchange);
-            return new DurableSettlementResult(false, "publish nack");
+            if (outcome == ConfirmedPublishOutcome.Returned)
+            {
+                LogDurableParkMessageReturned(deadLetterExchange);
+            }
+            else if (outcome != ConfirmedPublishOutcome.Confirmed)
+            {
+                LogDurableParkNack(deadLetterExchange);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // Unexpected channel-level failure.
+            // Header mapping or body flattening failed.
             LogDurableParkNack(deadLetterExchange);
             return new DurableSettlementResult(false, "publish nack");
         }
@@ -103,15 +101,27 @@ internal sealed partial class RabbitMqTransportAdapter
             await confirmChannel.DisposeAsync().ConfigureAwait(false);
         }
 
-        // Re-publication was durably confirmed by the broker.
-        // ACK the original delivery ONLY now — the durable-park invariant:
-        // the ordering key must not be released before the head is durably parked.
-        await consumerChannel.BasicAckAsync(
-            deliveryTag: message.DeliveryTag,
-            multiple: false,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+        switch (outcome)
+        {
+            case ConfirmedPublishOutcome.Confirmed:
+                // Re-publication was durably confirmed by the broker.
+                // ACK the original delivery ONLY now — the durable-park invariant:
+                // the ordering key must not be released before the head is durably parked.
+                await consumerChannel.BasicAckAsync(
+                    deliveryTag: message.DeliveryTag,
+                    multiple: false,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        return new DurableSettlementResult(true, null);
+                return new DurableSettlementResult(true, null);
+
+            case ConfirmedPublishOutcome.Returned:
+                // Dead-letter exchange has no bound queue.
+                return new DurableSettlementResult(false, "message returned unrouted");
+
+            default:
+                // Nacked, TimedOut, ChannelClosed, Ambiguous: not durably stored (or unknown) — keep the head.
+                return new DurableSettlementResult(false, "publish nack");
+        }
     }
 
     [LoggerMessage(Level = LogLevel.Warning,
