@@ -46,10 +46,10 @@ When the broker blocks publishing (for example on a memory or disk alarm) it blo
 Connection count per bus:
 
 - 2 connections in steady state.
-- +1 when the request client is used (it opens its own connection).
+- +1 in steady state when the request client is used: it opens its own connection, `BareWire-request`, built from the same connection string, credentials, TLS settings and recovery settings as the adapter's connections. After a broker outage, the replaced request connection may stay open until the process ends (at most one extra connection per outage), and it counts towards the broker connection limit.
 - +1 briefly while the publish connection is reopened (the replaced connection is closed in the background while the new one is already open).
 
-Set the broker connection limit to at least 4 per bus when the request client is used, otherwise to at least 3.
+Set the broker connection limit to at least 4 per bus when the request client is used, otherwise to at least 3 — after broker outages the request client may hold one extra connection per outage, so leave headroom above that.
 
 Notes:
 

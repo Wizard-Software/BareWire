@@ -4,9 +4,10 @@ using RabbitMQ.Client;
 namespace BareWire.Transport.RabbitMQ.Internal;
 
 /// <summary>
-/// The single place that builds a <see cref="ConnectionFactory"/> for the adapter's broker connections: URI,
-/// recovery, credential overrides, TLS and the client-provided connection name. Every connection the adapter
-/// opens goes through it, so all of them carry identical credentials and TLS parameters.
+/// The single place that builds a <see cref="ConnectionFactory"/> for every broker connection of this transport —
+/// the adapter's consume and publish connections and the request client's own connection: URI, recovery,
+/// credential overrides, TLS and the client-provided connection name. Every connection goes through it, so all of
+/// them carry identical credentials and TLS parameters.
 /// </summary>
 internal static class RabbitMqConnectionFactoryBuilder
 {

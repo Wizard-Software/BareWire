@@ -17,6 +17,9 @@ namespace BareWire.Transport.RabbitMQ;
 /// </summary>
 internal sealed partial class RabbitMqRequestClientFactory : IRequestClientFactory, IAsyncDisposable
 {
+    // Connection name shown by the broker for the request client's own connection.
+    internal const string RequestConnectionName = "BareWire-request";
+
     private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
 
     private readonly RabbitMqTransportOptions _options;
@@ -32,6 +35,9 @@ internal sealed partial class RabbitMqRequestClientFactory : IRequestClientFacto
 
     private IConnection? _connection;
     private int _disposed;
+
+    // 0 until the amqps-without-TLS warning has been logged once by this factory instance.
+    private int _amqpsWarningLogged;
 
     internal RabbitMqRequestClientFactory(
         RabbitMqTransportOptions options,
@@ -74,8 +80,9 @@ internal sealed partial class RabbitMqRequestClientFactory : IRequestClientFacto
         ILogger clientLogger = _loggerFactory.CreateLogger<RabbitMqRequestClient<T>>();
 
         // Parse connection URI and vhost once per client creation.
-        // The URI is already parsed in BuildConnectionFactory; we re-parse here to extract host/vhost
-        // for building rabbitmq:// endpoint addresses without passing the full Uri through the factory.
+        // The shared connection-factory builder parses the same URI when the connection is opened; it is re-parsed
+        // here to extract host/vhost for building rabbitmq:// endpoint addresses without passing the full Uri
+        // through the factory.
         (Uri connectionUri, string? vhost) = ParseConnectionInfo();
 
         var client = new RabbitMqRequestClient<T>(
@@ -241,31 +248,18 @@ internal sealed partial class RabbitMqRequestClientFactory : IRequestClientFacto
     private async Task<IConnection> CreateConnectionAsync(CancellationToken cancellationToken) =>
         await BuildConnectionFactory().CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
 
-    /// <summary>Builds the connection factory from the transport options, including credentials and TLS.</summary>
+    /// <summary>
+    /// Builds the connection factory through the shared builder used by the transport adapter, so TLS,
+    /// credentials and recovery settings match the adapter's connections.
+    /// </summary>
     internal ConnectionFactory BuildConnectionFactory()
     {
-        var uri = new Uri(_options.ConnectionString);
+        ConnectionFactory factory =
+            RabbitMqConnectionFactoryBuilder.Build(_options, RequestConnectionName, out bool amqpsWithoutTlsConfig);
 
-        var factory = new ConnectionFactory
+        if (amqpsWithoutTlsConfig && Interlocked.Exchange(ref _amqpsWarningLogged, 1) == 0)
         {
-            Uri = uri,
-            AutomaticRecoveryEnabled = _options.AutomaticRecoveryEnabled,
-            NetworkRecoveryInterval = _options.NetworkRecoveryInterval,
-        };
-
-        // Must follow the initializer: the Uri setter copies the URI user info into UserName/Password.
-        RabbitMqConnectionCredentials.ApplyOverrides(factory, _options);
-
-        if (_options.ConfigureTls is not null)
-        {
-            string serverName = uri.Host;
-            var tlsConfigurator = new RabbitMqTlsConfigurator();
-            _options.ConfigureTls(tlsConfigurator);
-            factory.Ssl = tlsConfigurator.Build(serverName);
-        }
-        else if (_options.SslOptions is not null)
-        {
-            factory.Ssl = _options.SslOptions;
+            LogAmqpsWithoutTlsConfig();
         }
 
         return factory;
@@ -280,6 +274,12 @@ internal sealed partial class RabbitMqRequestClientFactory : IRequestClientFacto
     [LoggerMessage(Level = LogLevel.Information,
         Message = "Request client created for '{MessageType}' (exchange='{Exchange}', routingKey='{RoutingKey}').")]
     private partial void LogRequestClientCreated(string messageType, string exchange, string routingKey);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "Request client connection URI uses 'amqps://' but no TLS configuration was provided via " +
+                  "ConfigureTls or SslOptions. The connection may fail if the broker requires TLS. " +
+                  "Call ConfigureTls on RabbitMqTransportOptions to configure TLS explicitly.")]
+    private partial void LogAmqpsWithoutTlsConfig();
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Exception while closing RabbitMQ request client factory connection during dispose.")]
