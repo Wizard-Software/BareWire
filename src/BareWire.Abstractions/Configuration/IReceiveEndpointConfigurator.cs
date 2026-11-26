@@ -1,3 +1,4 @@
+using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Serialization;
 
 namespace BareWire.Abstractions.Configuration;
@@ -202,4 +203,25 @@ public interface IReceiveEndpointConfigurator
     /// endpoint (see <see cref="IConsumerOrderingConfigurator"/> remarks).
     /// </remarks>
     void OrderedBy(Action<IConsumerOrderingConfigurator> configure);
+
+    /// <summary>
+    /// Enables delayed redelivery (second-level retry) for this endpoint: after the in-process retry is
+    /// exhausted, a failed message is redelivered after a longer delay instead of being dead-lettered.
+    /// </summary>
+    /// <remarks>
+    /// This is a default interface member that throws, so a transport whose endpoint configurator does not
+    /// support delayed redelivery fails fast at configuration time instead of silently ignoring the call.
+    /// Configurators that support the feature override it.
+    /// </remarks>
+    /// <param name="configure">Configures the delayed redelivery intervals and exception filters. Must not be <see langword="null"/>.</param>
+    /// <exception cref="BareWireConfigurationException">The transport's endpoint configurator does not support delayed redelivery.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="configure"/> is <see langword="null"/>.</exception>
+    void UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        throw new BareWireConfigurationException(
+            optionName: "UseDelayedRedelivery",
+            optionValue: null,
+            expectedValue: $"an endpoint configurator that supports delayed redelivery; '{GetType().Name}' does not");
+    }
 }

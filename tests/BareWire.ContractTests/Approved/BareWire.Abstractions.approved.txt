@@ -60,6 +60,11 @@ namespace BareWire.Abstractions
         Headers = 3,
         ConsistentHash = 4,
     }
+    public static class ExperimentalDiagnostics
+    {
+        public const string DelayedRedeliveryNativeDeliveryTime = "BWEXP0043";
+        public const string UrlFormat = "https://barewire.wizardsoftware.pl/articles/experimental-diagnostics.html#{0}";
+    }
     public sealed class FlowControlOptions
     {
         public FlowControlOptions() { }
@@ -181,6 +186,7 @@ namespace BareWire.Abstractions
         BatchReceive = 128,
         DlqNative = 256,
         FlowControl = 512,
+        DelayedRedelivery = 1024,
     }
 }
 namespace BareWire.Abstractions.Configuration
@@ -251,7 +257,10 @@ namespace BareWire.Abstractions.Configuration
     }
     public interface IConsumerConfigurator<TConsumer, TMessage> : BareWire.Abstractions.Configuration.IConsumerConfigurator<TConsumer>
         where TConsumer :  class, BareWire.Abstractions.IConsumer<TMessage>
-        where TMessage :  class { }
+        where TMessage :  class
+    {
+        void UseDelayedRedelivery(System.Action<BareWire.Abstractions.Configuration.IDelayedRedeliveryConfigurator> configure);
+    }
     public interface IConsumerOrderingConfiguration
     {
         int? Concurrency { get; }
@@ -273,6 +282,15 @@ namespace BareWire.Abstractions.Configuration
         BareWire.Abstractions.Configuration.IConsumerOrderingConfigurator MaxDeliveryAttempts(int attempts);
         BareWire.Abstractions.Configuration.IConsumerOrderingConfigurator Strategy(BareWire.Abstractions.Configuration.ConsumerOrderingStrategy strategy);
         BareWire.Abstractions.Configuration.IConsumerOrderingConfigurator TransportAffinity(BareWire.Abstractions.Configuration.TransportAffinity affinity);
+    }
+    public interface IDelayedRedeliveryConfigurator
+    {
+        BareWire.Abstractions.Configuration.IDelayedRedeliveryConfigurator FullRetryEachCycle();
+        BareWire.Abstractions.Configuration.IDelayedRedeliveryConfigurator Handle<TException>()
+            where TException : System.Exception;
+        BareWire.Abstractions.Configuration.IDelayedRedeliveryConfigurator Ignore<TException>()
+            where TException : System.Exception;
+        BareWire.Abstractions.Configuration.IDelayedRedeliveryConfigurator Intervals(params System.TimeSpan[] intervals);
     }
     public interface IHostConfigurator
     {
@@ -317,6 +335,7 @@ namespace BareWire.Abstractions.Configuration
         void ConfigureHeaderMapping(System.Action<BareWire.Abstractions.Headers.IHeaderMappingConfigurator> configure);
         void ConfigureTopology(System.Action<BareWire.Abstractions.Topology.ITopologyConfigurator> configure);
         void DefaultExchange(string exchangeName);
+        void DelayedRedeliveryConfirmTimeout(System.TimeSpan timeout);
         void GuaranteedRouting();
         void Host(string uri, System.Action<BareWire.Abstractions.Configuration.IHostConfigurator>? configure = null);
         void MapExchange<T>(string exchangeName)
@@ -356,6 +375,7 @@ namespace BareWire.Abstractions.Configuration
             where T :  class, BareWire.Abstractions.IRawConsumer;
         void StateMachineSaga<TSaga>()
             where TSaga :  class;
+        void UseDelayedRedelivery(System.Action<BareWire.Abstractions.Configuration.IDelayedRedeliveryConfigurator> configure);
         void UseDeserializer<TDeserializer>()
             where TDeserializer :  class, BareWire.Abstractions.Serialization.IMessageDeserializer;
         void UseSerializer<TSerializer>()
@@ -425,6 +445,12 @@ namespace BareWire.Abstractions.Exceptions
         public int ActualVersion { get; }
         public int ExpectedVersion { get; }
     }
+    public sealed class InboxClaimActiveException : BareWire.Abstractions.Exceptions.BareWireException
+    {
+        public InboxClaimActiveException(string messageId, string endpointName) { }
+        public string EndpointName { get; }
+        public string MessageId { get; }
+    }
     public sealed class RequestTimeoutException : BareWire.Abstractions.Exceptions.BareWireTransportException
     {
         public RequestTimeoutException(System.Type requestType, System.TimeSpan timeout, System.Uri? destinationAddress, string transportName = "Unknown", System.Exception? innerException = null) { }
@@ -463,6 +489,10 @@ namespace BareWire.Abstractions.Observability
         void InjectTraceContext(System.Diagnostics.Activity? activity, System.Collections.Generic.IDictionary<string, string> headers);
         void RecordConsume(string endpoint, string messageType, double durationMs, int messageSize);
         void RecordDeadLetter(string endpoint, string messageType);
+        void RecordDelayedRedelivery(string endpoint, string messageType, int level, string errorType);
+        void RecordDelayedRedeliveryDeferred(string endpoint, string reason);
+        void RecordDelayedRedeliveryExhausted(string endpoint, string messageType, string errorType);
+        void RecordDelayedRedeliveryFailed(string endpoint, string reason);
         void RecordFailure(string endpoint, string messageType, string errorType);
         void RecordInflight(string endpoint, string messageType, int delta, int bytesDelta);
         void RecordPublish(string endpoint, string messageType, int messageSize);
@@ -521,7 +551,9 @@ namespace BareWire.Abstractions.Pipeline
     public delegate System.Threading.Tasks.Task NextMiddleware(BareWire.Abstractions.Pipeline.MessageContext context);
     public static class WellKnownItemKeys
     {
+        public const string DelayedRedeliveryActive = "redelivery:delayed-active";
         public const string InboxFiltered = "inbox:filtered";
+        public const string Redelivered = "transport:redelivered";
         public const string RetryAttemptStarting = "retry:attempt-starting";
     }
 }
@@ -768,11 +800,27 @@ namespace BareWire.Abstractions.Topology
 }
 namespace BareWire.Abstractions.Transport
 {
+    public static class DelayedRedeliveryHeaders
+    {
+        public const string Count = "BW-DelayedRedeliveryCount";
+        public const string Deferrals = "BW-DelayedRedeliveryDeferrals";
+    }
     public sealed class DurableSettlementResult : System.IEquatable<BareWire.Abstractions.Transport.DurableSettlementResult>
     {
         public DurableSettlementResult(bool IsDurablyConfirmed, string? FailureReason) { }
         public string? FailureReason { get; init; }
         public bool IsDurablyConfirmed { get; init; }
+    }
+    public interface IDelayedRedeliveryIntervalConstraint
+    {
+        System.TimeSpan? MaximumSpan { get; }
+        System.TimeSpan MinimumInterval { get; }
+        string Source { get; }
+    }
+    public interface IDelayedRedeliveryTransport
+    {
+        System.TimeSpan MaxDelay { get; }
+        System.Threading.Tasks.ValueTask RedeliverAsync(BareWire.Abstractions.Transport.InboundMessage message, int level, System.TimeSpan delay, System.Threading.CancellationToken cancellationToken = default);
     }
     public interface INativeMessageScheduler
     {

@@ -17,4 +17,19 @@ public static class WellKnownItemKeys
     /// other middleware must not overwrite or remove it, and callbacks stored here must not throw.
     /// </summary>
     public const string RetryAttemptStarting = "retry:attempt-starting";
+
+    /// <summary>
+    /// Marks the message as running on an endpoint with an active delayed-redelivery stage. Framework-only:
+    /// written only by the core delayed-redelivery runner, never by user code or from wire headers.
+    /// </summary>
+    public const string DelayedRedeliveryActive = "redelivery:delayed-active";
+
+    /// <summary>
+    /// Whether the transport has delivered this message before. Framework-only: written by the transport
+    /// adapter from its own redelivery signal (for example the broker's redelivered flag, or an in-memory
+    /// delivery counter) and never from wire headers. It is written only on endpoints with an active
+    /// delayed-redelivery stage, together with <see cref="DelayedRedeliveryActive"/>; on other endpoints
+    /// the key is absent.
+    /// </summary>
+    public const string Redelivered = "transport:redelivered";
 }

@@ -61,4 +61,10 @@ public enum TransportCapabilities
     /// The transport participates in BareWire credit-based flow control to prevent consumer overload.
     /// </summary>
     FlowControl = 512,
+
+    /// <summary>
+    /// The transport can redeliver a failed message to its own endpoint after a delay, which makes delayed
+    /// redelivery (second-level retry) available on endpoints of this transport.
+    /// </summary>
+    DelayedRedelivery = 1024,
 }

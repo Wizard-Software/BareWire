@@ -1,3 +1,5 @@
+using BareWire.Abstractions.Exceptions;
+
 namespace BareWire.Abstractions.Configuration;
 
 /// <summary>
@@ -178,11 +180,12 @@ public interface IConsumerConfigurator<TConsumer>
 /// not a single produced key).
 /// </summary>
 /// <remarks>
-/// This two-parameter form inherits every (message-agnostic) member from the single-parameter façade
-/// <see cref="IConsumerConfigurator{TConsumer}"/>; the current four settings are all message-agnostic and
-/// therefore live on the façade. The second type parameter binds the consumer's message type at the type
-/// level and reserves this form for future members that genuinely require <typeparamref name="TMessage"/>.
-/// The change is additive and non-breaking: existing callers of the four inherited methods continue to see
+/// This two-parameter form inherits every message-agnostic member from the single-parameter façade
+/// <see cref="IConsumerConfigurator{TConsumer}"/>; the second type parameter binds the consumer's message
+/// type at the type level and hosts the members that need it. <see cref="UseDelayedRedelivery"/> lives
+/// deliberately on this form: it is available only on an endpoint with a single consumer and is not
+/// reachable from a <see cref="ConsumerDefinition{TConsumer}"/>, which receives the one-parameter façade.
+/// The change is additive and non-breaking: existing callers of the inherited methods continue to see
 /// them unchanged through inheritance.
 /// </remarks>
 /// <typeparam name="TConsumer">
@@ -193,7 +196,25 @@ public interface IConsumerConfigurator<TConsumer, TMessage> : IConsumerConfigura
     where TConsumer : class, IConsumer<TMessage>
     where TMessage : class
 {
-    // The four message-agnostic settings (RoutingKey, RoutingKeys, AcceptUntyped, UseMassTransitEnvelope)
-    // are inherited from IConsumerConfigurator<TConsumer>. This form is reserved for future members that
-    // require TMessage bound at the type level.
+    /// <summary>
+    /// Overrides the endpoint's delayed redelivery (second-level retry) settings for this consumer: after
+    /// the in-process retry is exhausted, a failed message is redelivered after a longer delay instead of
+    /// being dead-lettered.
+    /// </summary>
+    /// <remarks>
+    /// This is a default interface member that throws, so a configurator that does not support a
+    /// per-consumer override fails fast at configuration time instead of silently ignoring the call.
+    /// Configurators that support the feature override it.
+    /// </remarks>
+    /// <param name="configure">Configures the delayed redelivery intervals and exception filters. Must not be <see langword="null"/>.</param>
+    /// <exception cref="BareWireConfigurationException">This consumer configurator does not support a per-consumer delayed redelivery override.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="configure"/> is <see langword="null"/>.</exception>
+    void UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        throw new BareWireConfigurationException(
+            optionName: "UseDelayedRedelivery",
+            optionValue: null,
+            expectedValue: $"a consumer configurator that supports a per-consumer delayed-redelivery override; '{GetType().Name}' does not");
+    }
 }

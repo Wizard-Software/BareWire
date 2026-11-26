@@ -12,6 +12,7 @@ internal sealed class RabbitMqConfigurator : IRabbitMqConfigurator
     private string? _hostUri;
     private string? _defaultExchange;
     private bool _guaranteedRouting;
+    private TimeSpan? _delayedRedeliveryConfirmTimeout;
     private RabbitMqHostConfigurator? _hostConfigurator;
     private RabbitMqTopologyConfigurator? _topologyConfigurator;
     private RabbitMqHeaderMappingConfigurator? _headerMappingConfigurator;
@@ -40,6 +41,12 @@ internal sealed class RabbitMqConfigurator : IRabbitMqConfigurator
     }
 
     public void GuaranteedRouting() => _guaranteedRouting = true;
+
+    public void DelayedRedeliveryConfirmTimeout(TimeSpan timeout)
+    {
+        RabbitMqTransportOptions.ValidateDelayedRedeliveryConfirmTimeout(timeout);
+        _delayedRedeliveryConfirmTimeout = timeout;
+    }
 
     public void ConfigureTopology(Action<ITopologyConfigurator> configure)
     {
@@ -132,6 +139,11 @@ internal sealed class RabbitMqConfigurator : IRabbitMqConfigurator
         }
 
         options.GuaranteedRouting = _guaranteedRouting;
+
+        if (_delayedRedeliveryConfirmTimeout is { } confirmTimeout)
+        {
+            options.DelayedRedeliveryConfirmTimeout = confirmTimeout;
+        }
 
         if (_hostConfigurator is not null)
         {
@@ -414,17 +426,19 @@ internal sealed class RabbitMqConfigurator : IRabbitMqConfigurator
         {
             throw new BareWireConfigurationException(
                 optionName: "Host",
-                optionValue: uri,
+                optionValue: null,
                 expectedValue: "The URI must use the amqp:// or amqps:// scheme " +
-                               "(e.g. amqp://guest:guest@localhost:5672/).");
+                               "(e.g. amqp://guest:guest@localhost:5672/)." +
+                               " The supplied URI is not echoed because it may contain credentials.");
         }
 
         if (string.IsNullOrEmpty(parsed.Host))
         {
             throw new BareWireConfigurationException(
                 optionName: "Host",
-                optionValue: uri,
-                expectedValue: "The URI must contain a non-empty host name.");
+                optionValue: null,
+                expectedValue: "The URI must contain a non-empty host name." +
+                               " The supplied URI is not echoed because it may contain credentials.");
         }
     }
 }
