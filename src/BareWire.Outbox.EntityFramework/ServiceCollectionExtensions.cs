@@ -133,6 +133,9 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<ILogger<InboxFilter>>(),
             sp.GetRequiredService<InboxDiagnostics>()));
 
+        // One warning gate per container so the empty-message-id warning is logged once per endpoint.
+        services.TryAddSingleton<EmptyMessageIdWarningGate>();
+
         // Register the transactional middleware as scoped (depends on OutboxDbContext + EfCoreInboxStore).
         services.AddScoped<IMessageMiddleware>(sp => new TransactionalOutboxMiddleware(
             sp.GetRequiredService<OutboxDbContext>(),
@@ -140,7 +143,8 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<InboxFilter>(),
             sp.GetRequiredService<ILogger<TransactionalOutboxMiddleware>>(),
             sp.GetRequiredService<OutboxTransactionMode>(),
-            sp.GetRequiredService<OutboxOptions>()));
+            sp.GetRequiredService<OutboxOptions>(),
+            sp.GetRequiredService<EmptyMessageIdWarningGate>()));
 
         // Route messages published from a consumer (ConsumeContext, injected IBus, sagas) into the active
         // transactional outbox buffer. Replace (not TryAdd) so an interceptor the user registered earlier

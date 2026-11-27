@@ -78,6 +78,32 @@ internal sealed partial class InboxFilter
         return result;
     }
 
+    /// <summary>
+    /// Acquires the inbox lock without recording a non-acquired result as a duplicate; the caller decides
+    /// whether a non-acquired result is a duplicate and, if so, calls <see cref="RecordDuplicate"/>.
+    /// </summary>
+    internal ValueTask<InboxLockResult> TryLockUnrecordedAsync(
+        Guid messageId,
+        string consumerType,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(consumerType);
+
+        return _store.TryLockAsync(messageId, consumerType, _options.InboxLockTimeout, cancellationToken);
+    }
+
+    /// <summary>
+    /// Records a non-acquired <paramref name="result"/> as a duplicate (metric under
+    /// <paramref name="metricConsumerTag"/> and the duplicate log entry). No-op for
+    /// <see cref="InboxLockResult.Acquired"/>.
+    /// </summary>
+    internal void RecordDuplicate(Guid messageId, InboxLockResult result, string metricConsumerTag)
+    {
+        ArgumentNullException.ThrowIfNull(metricConsumerTag);
+
+        RecordIfNotAcquired(messageId, result, metricConsumerTag);
+    }
+
     private void RecordIfNotAcquired(Guid messageId, InboxLockResult result, string metricConsumerTag)
     {
         if (result == InboxLockResult.Acquired)

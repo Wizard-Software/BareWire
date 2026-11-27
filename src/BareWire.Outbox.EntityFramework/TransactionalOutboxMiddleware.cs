@@ -1,6 +1,8 @@
 using System.Data.Common;
 using System.Transactions;
+using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Pipeline;
+using BareWire.Abstractions.Transport;
 using BareWire.Outbox.EntityFramework.Internal;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -40,6 +42,7 @@ internal sealed partial class TransactionalOutboxMiddleware : IMessageMiddleware
     private readonly OutboxTransactionMode _transactionMode;
     private readonly int _maxBufferedMessages;
     private readonly long _maxBufferedBytes;
+    private readonly EmptyMessageIdWarningGate _emptyMessageIdWarningGate;
 
     internal static OutboxBuffer? Current => _current.Value;
 
@@ -47,13 +50,17 @@ internal sealed partial class TransactionalOutboxMiddleware : IMessageMiddleware
 
     internal static DbTransaction? CurrentTransaction => _currentTransaction.Value;
 
+    // Test seam: lets the DI test prove the warning gate is one shared singleton.
+    internal EmptyMessageIdWarningGate EmptyMessageIdWarningGate => _emptyMessageIdWarningGate;
+
     internal TransactionalOutboxMiddleware(
         OutboxDbContext dbContext,
         IOutboxStore outboxStore,
         InboxFilter inboxFilter,
         ILogger<TransactionalOutboxMiddleware> logger,
         OutboxTransactionMode transactionMode,
-        OutboxOptions? options = null)
+        OutboxOptions? options = null,
+        EmptyMessageIdWarningGate? emptyMessageIdWarningGate = null)
     {
         ArgumentNullException.ThrowIfNull(dbContext);
         ArgumentNullException.ThrowIfNull(outboxStore);
@@ -66,6 +73,7 @@ internal sealed partial class TransactionalOutboxMiddleware : IMessageMiddleware
         _inboxFilter = inboxFilter;
         _logger = logger;
         _transactionMode = transactionMode;
+        _emptyMessageIdWarningGate = emptyMessageIdWarningGate ?? new EmptyMessageIdWarningGate();
         OutboxOptions effective = options ?? OutboxOptions.Default;
         _maxBufferedMessages = effective.MaxBufferedMessagesPerConsume;
         _maxBufferedBytes = effective.MaxBufferedBytesPerConsume;
@@ -78,6 +86,16 @@ internal sealed partial class TransactionalOutboxMiddleware : IMessageMiddleware
             TransactionScopeOption.Required,
             new TransactionOptions { IsolationLevel = System.Transactions.IsolationLevel.ReadCommitted },
             TransactionScopeAsyncFlowOption.Enabled);
+
+    // The delayed-redelivery stage is signalled only through the in-process item written by the core runner;
+    // the same key arriving as a wire header is never read here.
+    private static bool IsDelayedRedeliveryActive(MessageContext context)
+        => context.Items.TryGetValue(WellKnownItemKeys.DelayedRedeliveryActive, out object? active) && active is true;
+
+    private static bool IsRedeliveredCopy(MessageContext context)
+        => (context.Headers.TryGetValue(DelayedRedeliveryHeaders.Count, out string? count)
+                && DelayedRedeliveryCountReader.IsPositive(count))
+            || (context.Items.TryGetValue(WellKnownItemKeys.Redelivered, out object? redelivered) && redelivered is true);
 
     public async Task InvokeAsync(MessageContext context, NextMiddleware nextMiddleware)
     {
@@ -112,21 +130,67 @@ internal sealed partial class TransactionalOutboxMiddleware : IMessageMiddleware
             // 1. Inbox deduplication check — deliberately OUTSIDE the transaction so the
             //    lock row is committed immediately and visible to other workers even if the
             //    business transaction later rolls back.
-            bool lockAcquired = await _inboxFilter
-                .TryLockAsync(
-                    context.MessageId,
-                    consumerType,
-                    metricConsumerTag: !string.IsNullOrEmpty(context.EndpointName)
-                        ? context.EndpointName
-                        : UnknownEndpointMetricTag,
-                    ct)
-                .ConfigureAwait(false);
+            //    On an endpoint with an active delayed-redelivery stage a redelivered copy that meets an
+            //    active, unprocessed claim is not acknowledged as a duplicate: the first attempt may still
+            //    be running or may have crashed, so the delivery is deferred via InboxClaimActiveException.
+            //    A message without a valid id (Guid.Empty) skips the inbox there, because every such message
+            //    would share one inbox key. Other endpoints keep the plain duplicate acknowledgement.
+            string metricConsumerTag = !string.IsNullOrEmpty(context.EndpointName)
+                ? context.EndpointName
+                : UnknownEndpointMetricTag;
+            bool redeliveryEndpoint = IsDelayedRedeliveryActive(context);
+            bool skipInbox = false;
 
-            if (!lockAcquired)
+            if (!redeliveryEndpoint)
             {
-                TransactionalOutboxLogMessages.DuplicateMessageSkipped(_logger, context.MessageId);
-                context.Items[InboxFiltered] = true;
-                return;
+                bool lockAcquired = await _inboxFilter
+                    .TryLockAsync(
+                        context.MessageId,
+                        consumerType,
+                        metricConsumerTag: metricConsumerTag,
+                        ct)
+                    .ConfigureAwait(false);
+
+                if (!lockAcquired)
+                {
+                    TransactionalOutboxLogMessages.DuplicateMessageSkipped(_logger, context.MessageId);
+                    context.Items[InboxFiltered] = true;
+                    return;
+                }
+            }
+            else if (context.MessageId == Guid.Empty)
+            {
+                if (_emptyMessageIdWarningGate.TryEnterFirstWarning(context.EndpointName))
+                {
+                    TransactionalOutboxLogMessages.EmptyMessageIdInboxSkippedFirst(_logger, context.EndpointName);
+                }
+                else
+                {
+                    TransactionalOutboxLogMessages.EmptyMessageIdInboxSkipped(_logger, context.EndpointName);
+                }
+
+                skipInbox = true;
+            }
+            else
+            {
+                InboxLockResult lockResult = await _inboxFilter
+                    .TryLockUnrecordedAsync(context.MessageId, consumerType, ct)
+                    .ConfigureAwait(false);
+
+                if (lockResult != InboxLockResult.Acquired)
+                {
+                    if (lockResult == InboxLockResult.ActiveClaim && IsRedeliveredCopy(context))
+                    {
+                        TransactionalOutboxLogMessages.InboxClaimActiveDeferred(
+                            _logger, context.MessageId, context.EndpointName);
+                        throw new InboxClaimActiveException(context.MessageId.ToString("D"), context.EndpointName);
+                    }
+
+                    _inboxFilter.RecordDuplicate(context.MessageId, lockResult, metricConsumerTag);
+                    TransactionalOutboxLogMessages.DuplicateMessageSkipped(_logger, context.MessageId);
+                    context.Items[InboxFiltered] = true;
+                    return;
+                }
             }
 
             var buffer = new OutboxBuffer(_maxBufferedMessages, _maxBufferedBytes);
@@ -195,8 +259,11 @@ internal sealed partial class TransactionalOutboxMiddleware : IMessageMiddleware
                 //    state and outbox messages in this same TransactionScope. No window exists
                 //    between committing the business state and setting ProcessedAt: either all
                 //    three writes commit together via scope.Complete(), or all three roll back.
-                await _inboxFilter.MarkProcessedAsync(context.MessageId, consumerType, ct)
-                    .ConfigureAwait(false);
+                if (!skipInbox)
+                {
+                    await _inboxFilter.MarkProcessedAsync(context.MessageId, consumerType, ct)
+                        .ConfigureAwait(false);
+                }
 
                 // 7. Commit: business state + outbox messages + processed marker atomically.
                 if (localTransaction is not null)
@@ -311,6 +378,28 @@ internal static partial class TransactionalOutboxLogMessages
     internal static partial void DuplicateMessageSkipped(
         ILogger logger,
         Guid messageId);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Message without a valid MessageId on delayed-redelivery endpoint {EndpointName} is processed without an inbox claim; deduplication is disabled for such messages and their consumers must be idempotent")]
+    internal static partial void EmptyMessageIdInboxSkippedFirst(
+        ILogger logger,
+        string endpointName);
+
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Message without a valid MessageId on delayed-redelivery endpoint {EndpointName} processed without an inbox claim")]
+    internal static partial void EmptyMessageIdInboxSkipped(
+        ILogger logger,
+        string endpointName);
+
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Inbox claim for message {MessageId} on delayed-redelivery endpoint {EndpointName} is still active; deferring the delivery")]
+    internal static partial void InboxClaimActiveDeferred(
+        ILogger logger,
+        Guid messageId,
+        string endpointName);
 
     [LoggerMessage(
         Level = LogLevel.Debug,
