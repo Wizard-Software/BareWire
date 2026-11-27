@@ -58,6 +58,46 @@ Notes:
 - When the client certificate is loaded up front (`WithMutualAuthentication()` with a certificate, or `SslOptions` with `Certs`), the client's automatic recovery keeps using the certificate from the original open; a rotated certificate takes effect on the next open performed by the adapter. This does not apply to a bare `CertPath`, which the RabbitMQ client reads when it establishes TLS.
 - A publish connection that is replaced or abandoned during a reopen is closed in the background; it can finish closing after `DisposeAsync` returns, within the connection close bound.
 
+## Delayed redelivery topology
+
+`DeclareDelayedRedelivery` declares the level queues that delayed redelivery uses to hold a message for an interval before it returns to its endpoint queue. Nothing is declared unless you call it, and it does not declare the endpoint queue itself.
+
+```csharp
+using BareWire.Transport.RabbitMQ.Topology;
+
+builder.Services.AddBareWireRabbitMq(rmq =>
+{
+    rmq.Host("amqp://guest:guest@localhost:5672/");
+    rmq.ConfigureTopology(t =>
+    {
+        t.DeclareQueue("orders");
+        t.DeclareDelayedRedelivery("orders", d => d
+            .Intervals(TimeSpan.FromMinutes(10), TimeSpan.FromHours(1))
+            .MaxLength(1_000_000));
+    });
+});
+```
+
+Each interval gets one level queue named `{queue}.delayed-redelivery.{interval}`. The interval is written in the largest whole unit that divides it exactly: `10m`, `90s`, `90m`, `1h`, `1d`. Changing this format later would change the queue names, so it is fixed.
+
+Every level queue is a durable quorum queue with a message TTL equal to its interval. Expired messages are dead-lettered through the default exchange back to the endpoint queue, with the `at-least-once` dead-letter strategy and `reject-publish` overflow. `MaxLength` and `MaxLengthBytes` optionally set `x-max-length` and `x-max-length-bytes` on every level queue. Level queues must not have consumers.
+
+Validation runs when you call `DeclareDelayedRedelivery`, before anything is declared, and throws `BareWireConfigurationException`:
+
+- 1 to 20 distinct intervals, each a positive number of whole seconds and at most 2^32 - 1 ms (the broker `x-message-ttl` limit).
+- A level queue name of at most 255 bytes of UTF-8. Names are validated strictly, so invalid Unicode such as a lone surrogate is rejected.
+- An endpoint queue name that does not contain `.delayed-redelivery.`.
+- A level queue name that is not already declared with `DeclareQueue`.
+
+Operational notes:
+
+- Without `MaxLength` or `MaxLengthBytes` the level queues have no broker-side limit, so `reject-publish` never takes effect. The limits also bound the dead-letter backlog that builds up while the endpoint queue does not accept messages (at-least-once dead-lettering). Alert on the depth of level queues.
+- Every endpoint multiplied by every interval is one replicated quorum queue, which is the cost on the broker.
+- Changing an interval after deployment creates a new queue and orphans the old one. Drain the old queue before deleting it, otherwise the messages still waiting in it are lost.
+- Changing `MaxLength` or `MaxLengthBytes` on an existing level queue fails on the next declaration with `PRECONDITION_FAILED` (406).
+
+Permissions: the bus declares topology at startup with the application user's credentials. Declaring a level queue for the first time (it carries a dead-letter exchange) needs `configure` and `read` on that queue and `write` on `amq.default`; re-declaring an existing queue needs only `configure`. Each new level queue (an interval change, a new endpoint, a recreated queue) needs `read` again at its own first declaration. If `read` has been narrowed, the next start fails with a 403 and no message is lost, so lift the narrowing for that deployment. `write` on `amq.default` allows publishing to any queue in the vhost. Since level queues are never consumed, `read` can be withheld from them with a regular expression such as `^(?!.*\.delayed-redelivery\.).*$`, but only for a user that does not create them, or after the first deployment (when another user deployed the topology or the queues already exist).
+
 ## Documentation
 
 Full documentation: [barewire.wizardsoftware.pl](https://barewire.wizardsoftware.pl)
