@@ -1,4 +1,7 @@
+using System.Diagnostics.CodeAnalysis;
+using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Headers;
+using BareWire.Abstractions.Transport;
 
 namespace BareWire.Transport.RabbitMQ;
 
@@ -35,24 +38,43 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
     internal bool ShouldIgnoreUnmapped { get; private set; }
 
     /// <inheritdoc />
+    /// <exception cref="BareWireConfigurationException">
+    /// <paramref name="headerName"/> is a header only the transport may write (the delayed redelivery counters
+    /// or <c>BW-Redelivered</c>).
+    /// </exception>
     public void MapCorrelationId(string headerName)
     {
         ArgumentException.ThrowIfNullOrEmpty(headerName);
+        ThrowIfTransportOwned(headerName, headerName);
         CorrelationIdMapping = headerName;
     }
 
     /// <inheritdoc />
+    /// <exception cref="BareWireConfigurationException">
+    /// <paramref name="headerName"/> is a header only the transport may write (the delayed redelivery counters
+    /// or <c>BW-Redelivered</c>).
+    /// </exception>
     public void MapMessageType(string headerName)
     {
         ArgumentException.ThrowIfNullOrEmpty(headerName);
+        ThrowIfTransportOwned(headerName, headerName);
         MessageTypeMapping = headerName;
     }
 
     /// <inheritdoc />
+    /// <exception cref="BareWireConfigurationException">
+    /// Either name is a header only the transport may write (the delayed redelivery counters or
+    /// <c>BW-Redelivered</c>); the comparison ignores letter case.
+    /// </exception>
     public void MapHeader(string bareWireHeader, string transportHeader)
     {
         ArgumentException.ThrowIfNullOrEmpty(bareWireHeader);
         ArgumentException.ThrowIfNullOrEmpty(transportHeader);
+        if (IsTransportOwnedHeader(bareWireHeader) || IsTransportOwnedHeader(transportHeader))
+        {
+            ThrowTransportOwned($"{bareWireHeader} -> {transportHeader}");
+        }
+
         _customMappings[bareWireHeader] = transportHeader;
     }
 
@@ -61,4 +83,28 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
     {
         ShouldIgnoreUnmapped = ignore;
     }
+
+    // Headers written only by the transport: the delayed redelivery counters (on republish) and the redelivered
+    // flag (stamped by the consumer). A mapping naming one of them would let a publisher-controlled wire header
+    // be mapped onto it, or let the outbound path write it.
+    private static bool IsTransportOwnedHeader(string name) =>
+        name.Equals(DelayedRedeliveryHeaders.Count, StringComparison.OrdinalIgnoreCase) ||
+        name.Equals(DelayedRedeliveryHeaders.Deferrals, StringComparison.OrdinalIgnoreCase) ||
+        name.Equals(RabbitMqHeaderMapper.RedeliveredHeaderName, StringComparison.OrdinalIgnoreCase);
+
+    private static void ThrowIfTransportOwned(string name, string configuredValue)
+    {
+        if (IsTransportOwnedHeader(name))
+        {
+            ThrowTransportOwned(configuredValue);
+        }
+    }
+
+    [DoesNotReturn]
+    private static void ThrowTransportOwned(string configuredValue) =>
+        throw new BareWireConfigurationException(
+            "HeaderMapping",
+            configuredValue,
+            "a header other than BW-DelayedRedeliveryCount, BW-DelayedRedeliveryDeferrals and BW-Redelivered; " +
+            "these headers are written only by the transport");
 }

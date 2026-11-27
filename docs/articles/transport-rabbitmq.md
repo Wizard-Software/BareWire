@@ -207,23 +207,32 @@ Headers prefixed `BW-` are reserved for BareWire and the transport itself.
 - **Send side** — an unmapped `BW-*` header in any letter case (`BW-Forged`, `bw-forged`, `Bw-Forged`)
   is not published; it never reaches the broker.
 - **Receive side** — an unmapped raw AMQP header whose name starts with `BW-` in any letter case is
-  dropped before the consumer sees it, with two exceptions the transport itself stamps or reads:
+  dropped before the consumer sees it, except for the headers below, which the transport itself stamps
+  or reads:
   - `BW-MappingEpoch` — the diagnostic mapping-epoch marker the transport stamps on the wire itself. A
     forged value only affects diagnostics — it can trigger a spurious warning and overwrite the
     remembered lane epoch, masking or faking a real re-map — never routing, dispatch, or settlement.
   - `BW-MessageType` — accepted only while the AMQP `type` property is empty; the `type` property
     always wins.
-- **Routing metadata is always transport-authoritative** — `BW-Exchange`, `BW-RoutingKey`, and
-  `BW-ConsumerChannelId` are stamped by the transport from the delivery itself, never from a raw
-  header the publisher supplied.
+  - `BW-DelayedRedeliveryCount` and `BW-DelayedRedeliveryDeferrals` — the delayed redelivery counters
+    the transport writes when it republishes a message. They are kept only in that exact letter case,
+    also when `IgnoreUnmappedHeaders()` is set; a value longer than 10 characters, or one that is not
+    text, bytes or a number, is dropped on read.
+- **Routing metadata is always transport-authoritative** — `BW-Exchange`, `BW-RoutingKey`,
+  `BW-ConsumerChannelId`, and `BW-Redelivered` are stamped by the transport from the delivery itself,
+  never from a raw header the publisher supplied. `BW-Redelivered` is set to `true` only when the
+  broker flags the delivery as redelivered; a raw `BW-Redelivered` header on the wire is dropped.
 - **What the publisher still controls** — the message type (via the AMQP `type` property, or a raw
   `BW-MessageType` header while `type` is empty), `message-id`, `correlation-id`, `reply-to`,
-  `content-type`, `traceparent`, and the routing key value used at publish time. For untrusted
+  `content-type`, `traceparent`, the routing key value used at publish time, and the two delayed
+  redelivery counters `BW-DelayedRedeliveryCount` and `BW-DelayedRedeliveryDeferrals` (exact letter
+  case, at most 10 characters). Consumer code must not trust the counters: the transport only clamps
+  them. For untrusted
   publishers, restrict access with broker permissions or an authorization middleware rather than
   relying on the header filter alone.
 - **The in-memory transport applies the same reserved-prefix rule, with the same nuance** — both
-  transports strip an unmapped `BW-*` header the publisher sets, and both let `BW-MessageType` through.
-  RabbitMQ narrows that to the case where the AMQP `type` property is empty, and additionally lets you
+  transports strip an unmapped `BW-*` header the publisher sets (on RabbitMQ, except the two delayed
+  redelivery counters), and both let `BW-MessageType` through. RabbitMQ narrows that to the case where the AMQP `type` property is empty, and additionally lets you
   carry any other `BW-*` header through the broker with an explicit mapping — the in-memory transport
   has no mapping mechanism, so it never round-trips one.
 
@@ -236,7 +245,12 @@ transport.ConfigureHeaderMapping(headers =>
 });
 ```
 
-> **Behavior change:** an unmapped raw `BW-*` header a publisher sets no longer reaches consumers. To
+`BW-DelayedRedeliveryCount`, `BW-DelayedRedeliveryDeferrals`, and `BW-Redelivered` are written only by
+the transport. `MapHeader`, `MapCorrelationId`, and `MapMessageType` reject these three names in any
+letter case, on either side of a mapping, with a `BareWireConfigurationException` at configuration time.
+
+> **Behavior change:** an unmapped raw `BW-*` header a publisher sets no longer reaches consumers,
+> except the two delayed redelivery counters described above. To
 > keep one, map it explicitly as shown above. For the message type, set the AMQP `type` property or
 > configure `MapMessageType(...)` — a raw `BW-MessageType` header keeps working only while the `type`
 > property is empty.
