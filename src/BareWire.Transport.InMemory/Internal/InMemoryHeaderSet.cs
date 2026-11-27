@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Diagnostics.CodeAnalysis;
+using BareWire.Abstractions.Transport;
 
 namespace BareWire.Transport.InMemory.Internal;
 
@@ -98,6 +99,59 @@ internal sealed class InMemoryHeaderSet : IReadOnlyDictionary<string, string>
 
         return new InMemoryHeaderSet(entries, messageId);
     }
+
+    /// <summary>
+    /// Builds a NEW header set for a delayed-redelivery copy: every entry of <paramref name="source"/> except
+    /// the two delayed-redelivery counter headers (ordinal comparison), then the count header set to
+    /// <paramref name="count"/>, then the deferrals header set to <paramref name="deferrals"/> only when it is
+    /// greater than zero. The message identifier is preserved and <paramref name="source"/> is never mutated.
+    /// Cold path only (a delayed redelivery); the instance layout is unchanged, so the per-publish
+    /// <see cref="Stamp"/> allocation is unaffected.
+    /// </summary>
+    /// <param name="source">The header set of the delivery being redelivered.</param>
+    /// <param name="count">The delayed-redelivery count of the copy. Must be at least 1.</param>
+    /// <param name="deferrals">The deferral count of the copy. Must not be negative.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="source"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="count"/> is less than 1 or <paramref name="deferrals"/> is negative.</exception>
+    internal static InMemoryHeaderSet CreateDelayedRedeliveryCopy(InMemoryHeaderSet source, int count, int deferrals)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
+        ArgumentOutOfRangeException.ThrowIfNegative(deferrals);
+
+        int kept = 0;
+        foreach (KeyValuePair<string, string> entry in source._entries)
+        {
+            if (!IsDelayedRedeliveryCounter(entry.Key))
+            {
+                kept++;
+            }
+        }
+
+        var entries = new KeyValuePair<string, string>[kept + 1 + (deferrals > 0 ? 1 : 0)];
+        int index = 0;
+        foreach (KeyValuePair<string, string> entry in source._entries)
+        {
+            if (!IsDelayedRedeliveryCounter(entry.Key))
+            {
+                entries[index++] = entry;
+            }
+        }
+
+        entries[index++] = new KeyValuePair<string, string>(
+            DelayedRedeliveryHeaders.Count, DelayedRedeliveryHeaderValues.Format(count));
+        if (deferrals > 0)
+        {
+            entries[index] = new KeyValuePair<string, string>(
+                DelayedRedeliveryHeaders.Deferrals, DelayedRedeliveryHeaderValues.Format(deferrals));
+        }
+
+        return new InMemoryHeaderSet(entries, source.MessageId);
+    }
+
+    private static bool IsDelayedRedeliveryCounter(string key) =>
+        string.Equals(key, DelayedRedeliveryHeaders.Count, StringComparison.Ordinal)
+        || string.Equals(key, DelayedRedeliveryHeaders.Deferrals, StringComparison.Ordinal);
 
     /// <inheritdoc/>
     public int Count => _entries.Length;

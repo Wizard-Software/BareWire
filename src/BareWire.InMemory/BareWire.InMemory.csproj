@@ -9,4 +9,9 @@
     <ProjectReference Include="..\BareWire.Transport.InMemory\BareWire.Transport.InMemory.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The test harness passes its clock through an internal overload of AddBareWireWithInMemory. -->
+    <InternalsVisibleTo Include="BareWire.Testing" />
+  </ItemGroup>
+
 </Project>

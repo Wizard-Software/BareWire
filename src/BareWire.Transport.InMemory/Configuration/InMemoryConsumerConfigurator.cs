@@ -30,6 +30,7 @@ internal sealed class InMemoryConsumerConfigurator<TConsumer, TMessage> : IConsu
     private bool _acceptUntyped;
     private bool _useMassTransitEnvelope;
     private Action<IRetryConfigurator>? _configureRetry;
+    private Action<IDelayedRedeliveryConfigurator>? _configureDelayedRedelivery;
     private int? _prefetchCount;
     private int? _concurrentMessageLimit;
     private readonly List<ExchangeDeclaration> _topoExchanges = [];
@@ -73,6 +74,18 @@ internal sealed class InMemoryConsumerConfigurator<TConsumer, TMessage> : IConsu
     }
 
     /// <summary>
+    /// Captures this consumer's delayed redelivery override as a delegate over the public
+    /// <see cref="IDelayedRedeliveryConfigurator"/> fluent contract. The delegate is stored verbatim and is
+    /// not run here; it flows into <see cref="ConsumerRegistration.ConfigureDelayedRedelivery"/>. Last call wins.
+    /// </summary>
+    /// <param name="configure">The delayed-redelivery configuration delegate. Must not be <see langword="null"/>.</param>
+    public void UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        _configureDelayedRedelivery = configure;
+    }
+
+    /// <summary>
     /// Sets the endpoint-level prefetch limit. Bounds validation happens here, at materialization time
     /// (not on <see cref="ConsumerRegistration"/>). Last call wins.
     /// </summary>
@@ -108,7 +121,10 @@ internal sealed class InMemoryConsumerConfigurator<TConsumer, TMessage> : IConsu
             _useMassTransitEnvelope,
             _configureRetry,
             _prefetchCount,
-            _concurrentMessageLimit);
+            _concurrentMessageLimit)
+        {
+            ConfigureDelayedRedelivery = _configureDelayedRedelivery,
+        };
 
     /// <summary>
     /// Records one exchange + queue + binding fragment for this consumer's opt-in topology. This is a

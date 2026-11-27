@@ -68,6 +68,28 @@ public static class ServiceCollectionExtensions
         this IServiceCollection services,
         Action<IInMemoryConfigurator> transport,
         Action<IBusConfigurator>? bus = null)
+        => ServiceCollectionExtensions.AddBareWireWithInMemory(services, transport, bus, delayedRedeliveryTimeProvider: null);
+
+    /// <summary>
+    /// Registers BareWire together with the in-memory transport exactly like the public overload, additionally
+    /// letting the test harness drive the delayed-redelivery timers with its own <see cref="TimeProvider"/>.
+    /// </summary>
+    /// <remarks>
+    /// Deliberately a plain static method (not an extension) so it never competes with the public overload;
+    /// callers invoke it fully qualified.
+    /// </remarks>
+    /// <param name="services">The <see cref="IServiceCollection"/> to register services into.</param>
+    /// <param name="transport">Configures the in-memory transport.</param>
+    /// <param name="bus">Optional core bus configuration.</param>
+    /// <param name="delayedRedeliveryTimeProvider">
+    /// The clock for delayed-redelivery timers, or <see langword="null"/> to use the transport's default.
+    /// </param>
+    /// <returns>The same <see cref="IServiceCollection"/> to allow chaining.</returns>
+    internal static IServiceCollection AddBareWireWithInMemory(
+        IServiceCollection services,
+        Action<IInMemoryConfigurator> transport,
+        Action<IBusConfigurator>? bus,
+        TimeProvider? delayedRedeliveryTimeProvider)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(transport);
@@ -75,7 +97,10 @@ public static class ServiceCollectionExtensions
         GuardAgainstPriorRegistration(services);
 
         var capture = new DrainTimeoutCapturingConfigurator.Capture();
-        services.AddBareWireInMemory(inner => transport(new DrainTimeoutCapturingConfigurator(inner, capture)));
+        BareWire.Transport.InMemory.ServiceCollectionExtensions.AddBareWireInMemory(
+            services,
+            inner => transport(new DrainTimeoutCapturingConfigurator(inner, capture)),
+            delayedRedeliveryTimeProvider);
 
         BusShutdownOptions shutdown = CreateShutdownOptions(capture.DrainTimeout);
         services.TryAddSingleton(shutdown);

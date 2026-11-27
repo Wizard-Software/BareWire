@@ -38,7 +38,8 @@ namespace BareWire.Transport.InMemory;
 /// <c>AddBareWireInMemory</c>.
 /// </summary>
 internal sealed class InMemoryTransportAdapter
-    : ITransportAdapter, INativeMessageScheduler, IGracefulDrainTransport, ITransportHealthSource, IDisposable, IAsyncDisposable
+    : ITransportAdapter, INativeMessageScheduler, IGracefulDrainTransport, ITransportHealthSource,
+      IDelayedRedeliveryTransport, IDisposable, IAsyncDisposable
 {
     /// <summary>
     /// The interval <see cref="DrainAsync"/> polls at while waiting for every active queue to drain. A
@@ -54,6 +55,7 @@ internal sealed class InMemoryTransportAdapter
     private readonly InMemorySender _sender;
     private readonly InMemorySettlement _settlement;
     private readonly InMemoryDeferScheduler? _deferScheduler;
+    private readonly InMemoryDeferScheduler _delayedRedeliveryScheduler;
     private readonly InMemoryMessageScheduler _messageScheduler;
     private readonly TimeProvider _timeProvider;
 
@@ -112,6 +114,10 @@ internal sealed class InMemoryTransportAdapter
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(broker);
 
+        // Always bounded, whatever Validate() did or did not run: the sentinel 0 ("unbounded", the Defer
+        // path) must never reach the delayed-redelivery scheduler.
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxPendingDelayedRedeliveries);
+
         ILogger effectiveLogger = logger ?? (ILogger)NullLogger<InMemoryTransportAdapter>.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
 
@@ -146,6 +152,11 @@ internal sealed class InMemoryTransportAdapter
         _deferScheduler = options.DeferEnabled
             ? new InMemoryDeferScheduler(_timeProvider, BufferPool, _diagnostics)
             : null;
+        _delayedRedeliveryScheduler = new InMemoryDeferScheduler(
+            options.DelayedRedeliveryTimeProvider ?? _timeProvider,
+            BufferPool,
+            _diagnostics,
+            options.MaxPendingDelayedRedeliveries);
         _settlement = new InMemorySettlement(options, Registry, broker, Router, BufferPool, _deferScheduler, _diagnostics);
         _messageScheduler = new InMemoryMessageScheduler(
             _timeProvider, BufferPool, Router, _sender, options,
@@ -161,9 +172,11 @@ internal sealed class InMemoryTransportAdapter
     /// <see cref="INativeMessageScheduler"/> unconditionally, so <c>BareWire.Saga</c>'s
     /// <c>SchedulingStrategy.Auto</c> selects the native schedule provider for the in-memory transport
     /// instead of one that would call <see cref="DeployTopologyAsync"/> at runtime — see
-    /// <see cref="ScheduleAsync"/> for what "native" means on an in-memory, single-process transport.
+    /// <see cref="ScheduleAsync"/> for what "native" means on an in-memory, single-process transport. Also
+    /// <see cref="TransportCapabilities.DelayedRedelivery"/>, always on: see <see cref="RedeliverAsync"/>.
     /// </remarks>
-    public TransportCapabilities Capabilities => TransportCapabilities.NativeScheduling;
+    public TransportCapabilities Capabilities =>
+        TransportCapabilities.NativeScheduling | TransportCapabilities.DelayedRedelivery;
 
     /// <inheritdoc />
     /// <remarks>
@@ -197,9 +210,24 @@ internal sealed class InMemoryTransportAdapter
             _queueDiagnostics.ReportHealth(queue, occupancy, capacity);
         }
 
+        // The delayed-redelivery limit is reported only once it is nearly exhausted (90% or more pending),
+        // so a healthy adapter still lists exactly its queues.
+        int redeliveryLimit = Options.MaxPendingDelayedRedeliveries;
+        int redeliveryPending = redeliveryLimit - _delayedRedeliveryScheduler.AvailablePendingCapacity;
+        bool redeliveryDegraded = (long)redeliveryPending * 10 >= (long)redeliveryLimit * 9;
+        if (redeliveryDegraded)
+        {
+            aggregate = BusStatus.Degraded;
+            endpoints.Add(new EndpointHealthStatus(
+                "delayed-redelivery", BusStatus.Degraded, $"pending {redeliveryPending} of {redeliveryLimit}"));
+        }
+
         string description = aggregate == BusStatus.Healthy
             ? "All in-memory queues are below 90% of capacity."
-            : $"{degradedCount} in-memory queue(s) at or above 90% of capacity.";
+            : degradedCount == 0
+                ? "The delayed-redelivery limit is at or above 90% of capacity."
+                : $"{degradedCount} in-memory queue(s) at or above 90% of capacity."
+                    + (redeliveryDegraded ? " The delayed-redelivery limit is at or above 90% of capacity." : string.Empty);
 
         return new BusHealthStatus(aggregate, description, endpoints);
     }
@@ -263,6 +291,38 @@ internal sealed class InMemoryTransportAdapter
     /// is off. A test hook.
     /// </summary>
     internal int PendingDeferCount => _deferScheduler?.PendingCount ?? 0;
+
+    /// <summary>
+    /// Gets the number of delayed redeliveries (see <see cref="RedeliverAsync"/>) currently pending —
+    /// scheduled and not yet written back or dropped. A test hook.
+    /// </summary>
+    internal int PendingDelayedRedeliveryCount => _delayedRedeliveryScheduler.PendingCount;
+
+    /// <summary>
+    /// Gets the number of pending-redelivery places currently free (the limit when nothing is pending). A
+    /// test hook.
+    /// </summary>
+    internal int AvailableDelayedRedeliveryCapacity => _delayedRedeliveryScheduler.AvailablePendingCapacity;
+
+    /// <summary>
+    /// Gets how many times the delayed-redelivery scheduler swallowed a permit-precondition violation. A
+    /// test hook; always zero in a correct run.
+    /// </summary>
+    internal int DelayedRedeliveryPermitInvariantViolationCount => _delayedRedeliveryScheduler.PermitInvariantViolationCount;
+
+    /// <summary>
+    /// Gets the clock the delayed-redelivery scheduler really arms its timers with (read from the scheduler,
+    /// not from a stored copy). A test hook.
+    /// </summary>
+    internal TimeProvider DelayedRedeliveryTimeProvider => _delayedRedeliveryScheduler.TimeProvider;
+
+    /// <summary>
+    /// Gets the factory that builds the header set of a delayed-redelivery copy. A test hook: tests replace
+    /// it with a throwing delegate to drive the requeue path. Init-only, so it is fixed at construction and
+    /// never mutable on the dependency injection singleton.
+    /// </summary>
+    internal Func<InMemoryHeaderSet, int, int, InMemoryHeaderSet> DelayedRedeliveryHeadersFactory { get; init; }
+        = InMemoryHeaderSet.CreateDelayedRedeliveryCopy;
 
     /// <summary>
     /// Gets the number of native-scheduled messages (see <see cref="ScheduleAsync"/>) currently pending —
@@ -733,6 +793,7 @@ internal sealed class InMemoryTransportAdapter
         }
 
         _deferScheduler?.Dispose();
+        _delayedRedeliveryScheduler.Dispose();
         _messageScheduler.Dispose();
 
         var droppedOnShutdownPerQueue = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -759,6 +820,155 @@ internal sealed class InMemoryTransportAdapter
     {
         Dispose();
         return ValueTask.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public TimeSpan MaxDelay => InMemoryTransportOptions.MaxDeferDelay;
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// <para>
+    /// Takes the in-flight entry of <paramref name="message"/>, copies its body and schedules the copy back
+    /// onto the same queue after <paramref name="delay"/>, with <c>BW-DelayedRedeliveryCount</c> set to
+    /// <paramref name="level"/> and <c>BW-DelayedRedeliveryDeferrals</c> counting the repeats at the same
+    /// level. The copy reuses the entry's reserved slot, so it never waits for queue capacity, and is a
+    /// first delivery again (<c>BW-RedeliveryCount</c> is absent). The original message is only borrowed:
+    /// the caller disposes it. <paramref name="delay"/> must lie in <c>[0, MaxDelay]</c>; <see cref="MaxDelay"/>
+    /// itself (about 49.7 days) is accepted.
+    /// </para>
+    /// <para>
+    /// <b>Pending limit.</b> At most <see cref="InMemoryTransportOptions.MaxPendingDelayedRedeliveries"/>
+    /// redeliveries are pending at once, shared by every endpoint of the adapter. When the limit is
+    /// reached the call waits for a free place. That wait honours ONLY <paramref name="cancellationToken"/>:
+    /// the caller MUST pass a token that is cancelled when its endpoint stops, because
+    /// <see cref="CancellationToken.None"/> can block the stop until some pending timer fires (up to about
+    /// 49.7 days). A cancelled wait throws <see cref="OperationCanceledException"/> and leaves the original
+    /// in flight, so the caller settles it.
+    /// </para>
+    /// <para>
+    /// <b>Silent exits.</b> The call completes without an effect when the message was already settled or
+    /// swept (<see cref="TryTakeInFlight"/> is <see langword="false"/>), and when its body can no longer be
+    /// copied because the message was already disposed (the slot is released and the delivery counted as
+    /// disposed-unsettled, the same accounting as <c>Defer</c>). Copying may block the calling thread for up
+    /// to five seconds while another thread holds a pin on the message, and the call holds its place in the
+    /// pending limit meanwhile.
+    /// </para>
+    /// <para>
+    /// <b>Failures.</b> When building the copy fails (including an exception from the buffer-pool observer),
+    /// the original is handed to the requeue path — a <c>Warning</c> is logged and the delivery is settled
+    /// as <see cref="SettlementAction.Requeue"/>, so it returns to the head of its queue, or goes to the
+    /// dead-letter queue when <c>MaxRedeliveries</c> is reached — and the exception propagates. When arming the
+    /// timer fails, the scheduler has already released the slot, the buffer and the place, logged an
+    /// <c>Error</c> and rethrown: the caller releases nothing and a later settlement of the original is a
+    /// no-op. When the adapter is already closed the delivery is dropped as a shutdown drop.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="message"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="level"/> is less than one, or <paramref name="delay"/> is outside <c>[0, MaxDelay]</c>.
+    /// </exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled while waiting.</exception>
+    public async ValueTask RedeliverAsync(
+        InboundMessage message, int level, TimeSpan delay, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        ArgumentOutOfRangeException.ThrowIfLessThan(level, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(delay, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(delay, MaxDelay);
+
+        await _delayedRedeliveryScheduler.WaitForPendingCapacityAsync(cancellationToken).ConfigureAwait(false);
+
+        // The place acquired above belongs to the scheduler once it accepts the entry; every other exit
+        // gives it back exactly once.
+        bool handedOff = false;
+        try
+        {
+            RedeliverTaken(message, level, delay, ref handedOff);
+        }
+        finally
+        {
+            if (!handedOff)
+            {
+                _delayedRedeliveryScheduler.ReleasePendingCapacity();
+            }
+        }
+    }
+
+    private void RedeliverTaken(InboundMessage message, int level, TimeSpan delay, ref bool handedOff)
+    {
+        if (!TryTakeInFlight(message, out InFlightDelivery entry))
+        {
+            return;
+        }
+
+        InMemoryQueue queue = entry.Queue;
+        byte[]? copy = null;
+        RedeliveryPhase phase = RedeliveryPhase.Copy;
+        try
+        {
+            if (!InMemoryBodyCopier.TryCopy(entry, BufferPool, out byte[] rented))
+            {
+                // The message was disposed before its body could be pinned: same accounting as Defer.
+                queue.ReleaseSlot();
+                _diagnostics.DeliveriesDisposedUnsettled(queue.Name, 1);
+                return;
+            }
+
+            copy = rented;
+            phase = RedeliveryPhase.Build;
+
+            InMemoryHeaderSet previous = entry.Delivery.Headers;
+            int currentLevel = DelayedRedeliveryHeaderValues.ReadOrZero(previous, DelayedRedeliveryHeaders.Count);
+            int deferrals = level == currentLevel
+                ? SaturatingIncrement(DelayedRedeliveryHeaderValues.ReadOrZero(previous, DelayedRedeliveryHeaders.Deferrals))
+                : 0;
+            InMemoryHeaderSet headers = DelayedRedeliveryHeadersFactory(previous, level, deferrals);
+            var redelivery = new InMemoryDelivery(copy, entry.Delivery.Length, headers, redeliveryCount: 0);
+
+            phase = RedeliveryPhase.Schedule;
+            if (_delayedRedeliveryScheduler.TrySchedule(queue, redelivery, delay))
+            {
+                handedOff = true; // the slot, the buffer and the place now belong to the scheduler
+                return;
+            }
+
+            // The scheduler was already closed before it accepted anything: a shutdown drop.
+            phase = RedeliveryPhase.Dropped;
+            queue.ReleaseSlot();
+            BufferPool.Return(copy);
+            _diagnostics.DeliveriesDroppedOnShutdown(queue.Name, 1);
+        }
+        catch (Exception exception) when (phase is RedeliveryPhase.Copy or RedeliveryPhase.Build)
+        {
+            // This adapter still owns the taken entry and its slot: hand it to the requeue path (head of the
+            // queue, or the dead-letter queue at MaxRedeliveries) instead of losing it, then rethrow.
+            if (copy is not null)
+            {
+                BufferPool.Return(copy);
+            }
+
+            _diagnostics.DelayedRedeliveryReturnedToQueue(queue.Name, exception);
+            _settlement.Settle(SettlementAction.Requeue, entry);
+            throw;
+        }
+        catch (Exception) when (phase == RedeliveryPhase.Schedule)
+        {
+            // Every exception from TrySchedule means "accepted and rolled back" (slot, buffer and place
+            // already released by the scheduler): nothing is cleaned up here, or the slot and the buffer
+            // would be released twice.
+            handedOff = true;
+            throw;
+        }
+    }
+
+    private static int SaturatingIncrement(int value) => value == int.MaxValue ? value : value + 1;
+
+    private enum RedeliveryPhase
+    {
+        Copy,
+        Build,
+        Schedule,
+        Dropped,
     }
 
     /// <inheritdoc />

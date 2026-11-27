@@ -89,11 +89,28 @@ public sealed class BareWireTestHarness : IAsyncDisposable
     /// configured by <paramref name="transport"/> (for example to declare extra queues needed by an
     /// isolation or transport-level test) before the topology is frozen at bus startup.
     /// </summary>
+    internal static Task<BareWireTestHarness> CreateAsync(
+        Action<IBusConfigurator>? configure,
+        IRoutingKeyResolver? routingKeyResolver,
+        IExchangeResolver? exchangeResolver,
+        Action<IInMemoryConfigurator>? transport,
+        CancellationToken cancellationToken)
+        => CreateAsync(
+            configure, routingKeyResolver, exchangeResolver, transport,
+            delayedRedeliveryTimeProvider: null, cancellationToken);
+
+    /// <summary>
+    /// Creates a harness exactly like the overload above, additionally driving the in-memory transport's
+    /// delayed-redelivery timers with <paramref name="delayedRedeliveryTimeProvider"/> (for example a
+    /// <c>FakeTimeProvider</c>). Only the delayed-redelivery timers use that clock; drain and shutdown
+    /// budgets keep the real clock.
+    /// </summary>
     internal static async Task<BareWireTestHarness> CreateAsync(
         Action<IBusConfigurator>? configure,
         IRoutingKeyResolver? routingKeyResolver,
         IExchangeResolver? exchangeResolver,
         Action<IInMemoryConfigurator>? transport,
+        TimeProvider? delayedRedeliveryTimeProvider,
         CancellationToken cancellationToken)
     {
         ServiceCollection services = new();
@@ -109,7 +126,10 @@ public sealed class BareWireTestHarness : IAsyncDisposable
         services.TryAddSingleton<IMessageSerializer>(new NoOpMessageSerializer());
         services.TryAddSingleton<IMessageDeserializer>(new NoOpMessageDeserializer());
 
-        services.AddBareWireWithInMemory(
+        // Fully qualified: inside this namespace the simple name ServiceCollectionExtensions binds to the core's
+        // BareWire.ServiceCollectionExtensions. The internal overload carries the delayed-redelivery clock.
+        BareWire.InMemory.ServiceCollectionExtensions.AddBareWireWithInMemory(
+            services,
             t =>
             {
                 // Compatibility mode: default exchange "" plus auto-declared endpoint queues, so a
@@ -118,7 +138,8 @@ public sealed class BareWireTestHarness : IAsyncDisposable
                 t.AutoDeclareEndpointQueues();
                 transport?.Invoke(t);
             },
-            configure);
+            configure,
+            delayedRedeliveryTimeProvider);
 
         // AddBareWireWithInMemory replaces IRoutingKeyResolver/IExchangeResolver from configure's own
         // mappings — an override supplied to this method must therefore be applied AFTER the bundle
