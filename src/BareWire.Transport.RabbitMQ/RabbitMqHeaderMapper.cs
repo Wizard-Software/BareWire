@@ -344,6 +344,28 @@ internal sealed class RabbitMqHeaderMapper
         return (props, amqpHeaders);
     }
 
+    /// <summary>
+    /// Maps the headers of a delayed redelivery copy: the regular <see cref="MapOutbound"/> mapping (which never
+    /// sends the counter headers), then stamps the two delayed redelivery counters on the AMQP headers and marks
+    /// the message persistent. Only the transport stamps the counters.
+    /// </summary>
+    /// <param name="bareWireHeaders">The copy headers, typically from <c>DelayedRedeliveryCopyHeaders.Build</c>.</param>
+    /// <param name="level">The delayed redelivery level of the copy; must not be negative.</param>
+    /// <param name="deferrals">The deferral count of the copy; must not be negative.</param>
+    internal (BasicProperties Props, Dictionary<string, object?> Headers) MapOutboundForDelayedRedelivery(
+        IReadOnlyDictionary<string, string> bareWireHeaders,
+        int level,
+        int deferrals)
+    {
+        (BasicProperties props, Dictionary<string, object?> headers) = MapOutbound(bareWireHeaders);
+
+        headers[DelayedRedeliveryHeaders.Count] = CounterHeaderValue(level);
+        headers[DelayedRedeliveryHeaders.Deferrals] = CounterHeaderValue(deferrals);
+        props.DeliveryMode = DeliveryModes.Persistent;
+
+        return (props, headers);
+    }
+
     // Returns the normalized name of a trace header that is passed through 1:1 whatever the IgnoreUnmapped setting
     // (traceparent has its own, earlier inbound branch). Compared case-insensitively.
     private static bool TryGetTraceHeaderKey(

@@ -16,7 +16,8 @@ using BwExchangeType = BareWire.Abstractions.ExchangeType;
 namespace BareWire.Transport.RabbitMQ;
 
 internal sealed partial class RabbitMqTransportAdapter
-    : ITransportAdapter, IConsumerChannelManager, IDurableParkSettlement, ITransportHealthSource, IAsyncDisposable
+    : ITransportAdapter, IConsumerChannelManager, IDurableParkSettlement, ITransportHealthSource,
+      IDelayedRedeliveryTransport, IAsyncDisposable
 {
     private readonly RabbitMqTransportOptions _options;
     private readonly TimeProvider _timeProvider;
@@ -101,6 +102,14 @@ internal sealed partial class RabbitMqTransportAdapter
         _onRecoveredAfterOverdue = (consumer, waited) =>
             LogConsumerRecoveredAfterOverdue(consumer.EndpointName, (long)waited.TotalSeconds);
 
+        // The set reaches the factory through an intermediate delegate, so a test may replace the seam later.
+        CreateDelayedRedeliveryChannel = CreateDefaultDelayedRedeliveryChannelAsync;
+        _timeoutPool = new TimeoutCancellationPool(_timeProvider);
+        _delayedRedeliveryChannels = new DelayedRedeliveryChannelSet(
+            ct => CreateDelayedRedeliveryChannel(ct),
+            CloseDetachedDelayedRedeliveryChannel,
+            ConsecutiveTimeoutsBeforeReplace);
+
         LogPublishRoutingDivergences();
     }
 
@@ -129,7 +138,8 @@ internal sealed partial class RabbitMqTransportAdapter
     public TransportCapabilities Capabilities =>
         TransportCapabilities.PublisherConfirms |
         TransportCapabilities.DlqNative |
-        TransportCapabilities.FlowControl;
+        TransportCapabilities.FlowControl |
+        TransportCapabilities.DelayedRedelivery;
 
     /// <remarks>
     /// Assumes a single-writer caller (the bus publisher loop): batches are not sent concurrently.
@@ -941,6 +951,10 @@ internal sealed partial class RabbitMqTransportAdapter
 
         _activeConsumers.Clear();
 
+        // Detaches the delayed redelivery channels and starts their closes. Runs before the snapshot of the pending
+        // closes below, so those closes are waited for under the same bound as the connection closes.
+        await _delayedRedeliveryChannels.DisposeAsync().ConfigureAwait(false);
+
         // Exactly one side closes each connection: this exchange, or the caller that created it after the disposed
         // flag was set (see EnsureConnectedAsync and EnsurePublishConnectedSlowAsync). A connection that is still
         // being created when this runs is therefore closed by that caller, possibly after DisposeAsync has
@@ -979,6 +993,8 @@ internal sealed partial class RabbitMqTransportAdapter
                 LogConnectionCloseError(ex);
             }
         }
+
+        _timeoutPool.Dispose();
 
         // _connectionLock and _publishConnectionLock are intentionally not disposed: a SemaphoreSlim whose
         // AvailableWaitHandle was never read holds no unmanaged resource, and disposing it under a holder or a

@@ -167,6 +167,31 @@ queue, the failed message is routed to the DLX rather than discarded — without
 message is permanently lost (and BareWire logs a warning). Always configure a DLX on production
 queues. See [Retry and Dead Letter Queues](retry-and-dlq.md).
 
+## Delayed redelivery
+
+Delayed redelivery (second-level retry) holds a message that failed its in-process retries for a longer interval before it returns to the endpoint queue. Enable it with `UseDelayedRedelivery` on a receive endpoint, or on a single consumer inside `Consumer<TConsumer, TMessage>(c => ...)`; both accept the same configuration delegate (`Intervals`, `Handle`, `Ignore`, `FullRetryEachCycle`) and the consumer form overrides the endpoint one. The level queues it publishes to must be declared with `DeclareDelayedRedelivery` (see [Topology](topology.md)).
+
+```csharp
+rmq.ReceiveEndpoint("orders", e =>
+{
+    e.UseDelayedRedelivery(d => d.Intervals(TimeSpan.FromMinutes(10), TimeSpan.FromHours(1)));
+    e.Consumer<OrderConsumer, OrderCreated>();
+});
+```
+
+How the transport redelivers a message:
+
+- It publishes a copy of the message to the level queue for the current interval, using the default exchange and a publisher confirm on a dedicated confirm channel per endpoint (on the publish connection). Only the TTL plus dead-letter cascade strategy is supported: the level queue expires the copy and dead-letters it back to the endpoint queue.
+- The copy carries the counters `BW-DelayedRedeliveryCount` and `BW-DelayedRedeliveryDeferrals`. Broker-managed headers (`x-death`, `x-first-death-*`, `x-last-death-*`, `x-delivery-count`, `x-opt-delivery-time`, `x-received-from`, `CC` and `BCC`) are stripped from the copy.
+- The wait for the confirm is bounded by `DelayedRedeliveryConfirmTimeout` (5 seconds by default). The same bound also covers acquiring the confirm channel.
+- Outcome of the attempt: a confirm acknowledges the original delivery; a broker nack or a returned message (`basic.return`, for example when no level queue matches the delay) dead-letters the original; a timeout or a closed channel requeues the original after the backoff, so the message is never lost.
+- After 3 consecutive confirm timeouts the confirm channel of that endpoint is closed and recreated.
+- A message is dead-lettered without being published when the delay is not a whole number of seconds, the level queue name is longer than 255 bytes of UTF-8, or an AMQP short string property of the copy is longer than 255 UTF-8 bytes.
+- A message is also dead-lettered without being published when the headers of the copy would not fit one AMQP frame (`frame_max`, 128 KiB by default, or the value the publish connection negotiated). A header that fitted the original can grow in the copy, for example when invalid UTF-8 bytes in a value become the three-byte replacement character.
+- There is no limiter for outstanding confirms; the number of unconfirmed publishes on a channel is bounded by the endpoint `ConcurrentMessageLimit`.
+- The longest supported delay is 4 294 967 295 ms (about 49.7 days), the broker `x-message-ttl` limit.
+- Inbox deduplication across redelivery cycles needs a producer-assigned `MessageId`; a message without one is a new message on each cycle from the Inbox point of view.
+
 ## Routing semantics
 
 A publisher confirm tells you the broker **accepted** a publication — not that it **routed** it to a

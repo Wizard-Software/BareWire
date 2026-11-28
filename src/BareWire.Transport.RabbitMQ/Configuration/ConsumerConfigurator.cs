@@ -39,6 +39,7 @@ internal sealed class ConsumerConfigurator<TConsumer, TMessage> : IConsumerConfi
     private bool _acceptUntyped;
     private bool _useMassTransitEnvelope;
     private Action<IRetryConfigurator>? _configureRetry;
+    private Action<IDelayedRedeliveryConfigurator>? _configureDelayedRedelivery;
     private int? _prefetchCount;
     private int? _concurrentMessageLimit;
     private readonly List<ExchangeDeclaration> _topoExchanges = [];
@@ -83,6 +84,13 @@ internal sealed class ConsumerConfigurator<TConsumer, TMessage> : IConsumerConfi
         _configureRetry = configure;
     }
 
+    /// <inheritdoc />
+    public void UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        _configureDelayedRedelivery = configure;
+    }
+
     /// <summary>
     /// Sets the endpoint-level prefetch limit — the maximum number of unacknowledged messages the broker may
     /// deliver to this consumer before waiting for settlement. Bounds validation happens here, at
@@ -123,7 +131,10 @@ internal sealed class ConsumerConfigurator<TConsumer, TMessage> : IConsumerConfi
             _useMassTransitEnvelope,
             _configureRetry,
             _prefetchCount,
-            _concurrentMessageLimit);
+            _concurrentMessageLimit)
+        {
+            ConfigureDelayedRedelivery = _configureDelayedRedelivery,
+        };
 
     /// <summary>
     /// Records one exchange + queue + (exchange-&gt;queue) binding fragment for this consumer's opt-in AMQP
