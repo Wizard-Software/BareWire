@@ -209,7 +209,8 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<IBareWireInstrumentation>(),
             sp.GetRequiredService<ILoggerFactory>(),
             [.. sp.GetService<IEnumerable<ISagaMessageDispatcher>>() ?? []],
-            sp.GetService<BusShutdownOptions>()));
+            sp.GetService<BusShutdownOptions>(),
+            delayedRedeliveryConstraints: [.. sp.GetServices<IDelayedRedeliveryIntervalConstraint>()]));
 
         // IBusControl and IBus both resolve to the same BareWireBusControl singleton.
         services.AddSingleton<IBusControl>(sp => sp.GetRequiredService<BareWireBusControl>());

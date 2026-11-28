@@ -8,6 +8,7 @@ using BareWire.Abstractions.Serialization;
 using BareWire.Abstractions.Topology;
 using BareWire.Abstractions.Transport;
 using BareWire.Configuration;
+using BareWire.DelayedRedelivery;
 using BareWire.FlowControl;
 using BareWire.Pipeline.Retry;
 using BareWire.Serialization;
@@ -31,6 +32,7 @@ internal sealed partial class BareWireBusControl : IBusControl
     private readonly ILoggerFactory _loggerFactory;
     private readonly IReadOnlyList<ISagaMessageDispatcher> _sagaDispatchers;
     private readonly TimeSpan _drainTimeout;
+    private readonly IReadOnlyList<IDelayedRedeliveryIntervalConstraint> _delayedRedeliveryConstraints;
 
     private readonly object _stateLock = new();
     private readonly List<Task> _consumeTasks = [];
@@ -55,7 +57,8 @@ internal sealed partial class BareWireBusControl : IBusControl
         Abstractions.Observability.IBareWireInstrumentation instrumentation,
         ILoggerFactory loggerFactory,
         IReadOnlyList<ISagaMessageDispatcher> sagaDispatchers,
-        BusShutdownOptions? shutdownOptions = null)
+        BusShutdownOptions? shutdownOptions = null,
+        IReadOnlyList<IDelayedRedeliveryIntervalConstraint>? delayedRedeliveryConstraints = null)
     {
         _bus = bus ?? throw new ArgumentNullException(nameof(bus));
 
@@ -74,6 +77,10 @@ internal sealed partial class BareWireBusControl : IBusControl
         _loggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
         _sagaDispatchers = sagaDispatchers ?? [];
         _drainTimeout = (shutdownOptions ?? new BusShutdownOptions()).DrainTimeout;
+
+        // The null -> [] default exists for tests that construct the control directly. The DI factory always
+        // passes the registered constraints, so a production bus never runs with the constraints silently dropped.
+        _delayedRedeliveryConstraints = delayedRedeliveryConstraints ?? [];
     }
 
     // ── IBusControl ───────────────────────────────────────────────────────────
@@ -91,6 +98,13 @@ internal sealed partial class BareWireBusControl : IBusControl
         // Retry policies are materialized when the receive endpoints are constructed (after the bus is
         // marked started), so an empty or out-of-range retry configuration is validated here, before _started = true.
         ValidateRetryPolicies();
+
+        // Delayed redelivery is validated here, after the retry validation and before the bus is marked started,
+        // so a rejected configuration has no side effects. Startup only. The validated policies are indexed like
+        // _endpointBindings and are the instances the endpoint stage must receive (never materialized again).
+        // The result is unused until the endpoint stage gains its policy parameter; do not delete it as dead code.
+        DelayedRedeliveryPolicy?[] delayedRedeliveryPolicies = DelayedRedeliveryStartupValidator.Validate(
+            _endpointBindings, _adapter!, _delayedRedeliveryConstraints, _logger);
 
         // Advisory diagnostic (SEC-13 / ADR-030 §Security): an endpoint that declares AcceptUntyped()
         // without a registered schema-validation middleware exposes a type-less foreign-input trust

@@ -7,9 +7,9 @@ namespace BareWire.Abstractions.Configuration;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Methods return the configurator so calls can be chained. There is no default schedule: a configuration
-/// without a call to <see cref="Intervals"/> has no delayed redelivery levels, and the bus refuses to start
-/// with a configuration error.
+/// Methods return the configurator so calls can be chained. There is no default schedule: intervals are
+/// required, and a configuration with zero levels (no call to <see cref="Intervals"/>) is rejected with a
+/// configuration error when the bus starts.
 /// </para>
 /// <para>
 /// A failure caused by a serialization error or an unknown payload is never redelivered later. This is
@@ -28,7 +28,11 @@ public interface IDelayedRedeliveryConfigurator
 {
     /// <summary>
     /// Sets the delays applied before each successive delayed redelivery. The number of intervals is the
-    /// number of delayed redelivery levels.
+    /// number of delayed redelivery levels. Between 1 and 20 intervals; each must be greater than zero and not
+    /// exceed the transport's maximum delay. A configuration without intervals, with more than 20, or with an
+    /// out-of-range interval is rejected with a configuration error when the bus starts. Packages may register
+    /// additional constraints (a minimum interval per level and a maximum total span); a schedule that
+    /// violates any of them is rejected at start as well.
     /// </summary>
     /// <param name="intervals">The delay before each redelivery level, in order. Must not be empty.</param>
     /// <returns>This configurator, for chaining.</returns>
