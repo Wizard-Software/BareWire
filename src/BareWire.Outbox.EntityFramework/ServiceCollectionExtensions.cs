@@ -169,6 +169,12 @@ public static class ServiceCollectionExtensions
 
         services.AddSingleton(options);
 
+        // The inbox constrains delayed redelivery intervals; Core validates every registered constraint at bus
+        // start. AddSingleton (not TryAdd) — other packages, such as transports, may register constraints under the
+        // same service type and each one must reach the validator.
+        services.AddSingleton<IDelayedRedeliveryIntervalConstraint>(
+            new InboxDelayedRedeliveryIntervalConstraint(options));
+
         // Hosted-service registration order is load-bearing: IHostedService.StartAsync runs sequentially
         // in registration order, each awaited before the next starts. The dispatcher gates its first
         // claim/send on IHostApplicationLifetime.ApplicationStarted, which fires only after every service

@@ -65,6 +65,8 @@ The `TransactionalOutboxMiddleware` automatically deduplicates messages on the c
 
 > See: [Inbox Deduplication](inbox.md) for full details on configuration, composite keys, and multi-consumer patterns
 
+When an endpoint uses `UseDelayedRedelivery`, each delayed redelivery level must be at least `InboxLockTimeout + max(5 s, 10 %)` (35 s with the defaults) and the schedule total must stay below `InboxRetention`; otherwise bus start fails with `BareWireConfigurationException`. Keep the schedule well below `InboxRetention`, and keep `InboxLockTimeout` above the longest consumer run time including in-process retries, or the message may be processed twice.
+
 ## Consumer Business Writes: Single-Commit vs 2PC
 
 The inbox `ProcessedAt` marker is committed atomically with the consumer's work: inside a `System.Transactions.TransactionScope` on providers that support ambient transactions (PostgreSQL, SQL Server), or inside an explicit local transaction on SQLite (see [SQLite](#sqlite-explicit-local-transaction) below). The middleware pins **one** physical connection for its own inbox/outbox writes, so the common case stays single-connection.
