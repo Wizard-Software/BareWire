@@ -45,15 +45,24 @@ When the broker blocks publishing (for example on a memory or disk alarm) it blo
 
 Connection count per bus:
 
-- 2 connections in steady state.
+- 2 connections from the moment the bus starts (both are opened in `StartAsync`), also for a service that only publishes or only consumes, and for a bus without receive endpoints that never publishes.
 - +1 in steady state when the request client is used: it opens its own connection, `BareWire-request`, built from the same connection string, credentials, TLS settings and recovery settings as the adapter's connections. After a broker outage, the replaced request connection may stay open until the process ends (at most one extra connection per outage), and it counts towards the broker connection limit.
 - +1 briefly while the publish connection is reopened (the replaced connection is closed in the background while the new one is already open).
 
 Set the broker connection limit to at least 4 per bus when the request client is used, otherwise to at least 3 — after broker outages the request client may hold one extra connection per outage, so leave headroom above that.
 
+### Bus start
+
+The bus opens both connections (`BareWire-consume`, then `BareWire-publish`) in `StartAsync`, so `StartAsync` performs two connection handshakes.
+
+- When at least one receive endpoint with consumers uses delayed redelivery, a failure to open either connection fails `StartAsync` with `BareWireTransportException` (the original error is its `InnerException`). The connection opened by that attempt is closed and the bus stays stopped, so `StartAsync` can be called again. Each of the two opens is bounded by the RabbitMQ client's connection timeout plus its handshake timeout, and closing a connection from the failed attempt can add up to about 11 seconds, so pass a cancellation token to `StartAsync` as the hard bound.
+- Otherwise both opens together are bounded by `DelayedRedeliveryConfirmTimeout`. A failure or timeout is logged as a warning (exception type names only), the bus starts anyway, and a connection that is not open yet opens on first use.
+- Cancelling `StartAsync` always surfaces as `OperationCanceledException`.
+- `ConnectionTimeout` does not bound these opens.
+
 Notes:
 
-- Opening the publish connection from the durable park, and every reopen of it, is bounded by `DelayedRedeliveryConfirmTimeout`; the very first open triggered by a send is not bounded. When establishing a connection (TCP, TLS and authentication) takes longer than `DelayedRedeliveryConfirmTimeout`, the bounded opens never succeed, so keep the limit well above the typical connection setup time.
+- Opening the publish connection from the durable park, and every reopen of it, is bounded by `DelayedRedeliveryConfirmTimeout`. The first open of the publish connection now normally happens while the bus starts, with the limits described under Bus start; only when that attempt failed on a bus without delayed redelivery is the first open triggered by a send still not bounded. When establishing a connection (TCP, TLS and authentication) takes longer than `DelayedRedeliveryConfirmTimeout`, the bounded opens never succeed, so keep the limit well above the typical connection setup time.
 - The `ConfigureTls` callback runs on every open of each connection, so it must be idempotent.
 - When the client certificate is loaded up front (`WithMutualAuthentication()` with a certificate, or `SslOptions` with `Certs`), the client's automatic recovery keeps using the certificate from the original open; a rotated certificate takes effect on the next open performed by the adapter. This does not apply to a bare `CertPath`, which the RabbitMQ client reads when it establishes TLS.
 - A publish connection that is replaced or abandoned during a reopen is closed in the background; it can finish closing after `DisposeAsync` returns, within the connection close bound.

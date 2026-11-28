@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- RabbitMQ transport: the bus now opens both connections (`BareWire-consume` and `BareWire-publish`) in `StartAsync` instead of on first use. **Behavior change:** a bus with at least one receive endpoint with consumers that uses delayed redelivery fails `StartAsync` with `BareWireTransportException` when the broker is unreachable (the bus stays stopped and the connection opened by the attempt is closed); other buses log a warning after a failure or after `DelayedRedeliveryConfirmTimeout` and keep opening a missing connection on first use. Cancelling `StartAsync` always surfaces as `OperationCanceledException`. Every bus now holds both connections from start, also a service that only publishes or only consumes
+
 ## [3.1.0] - 2026-11-05
 
 ### Added

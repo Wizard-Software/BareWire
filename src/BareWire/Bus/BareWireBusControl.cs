@@ -131,6 +131,27 @@ internal sealed partial class BareWireBusControl : IBusControl
 
         LogBusStarting(_logger, _bus.BusId);
 
+        // A transport that prepares broker resources while the bus starts (for example its connections) does it
+        // here, before topology deployment and before any loop runs.
+        if (adapter is ITransportStartHook startHook)
+        {
+            TransportStartContext startContext = CreateTransportStartContext(delayedRedeliveryPolicies);
+            try
+            {
+                await startHook.OnBusStartingAsync(startContext, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // A failed start must leave the bus not started, so a later StartAsync can run again.
+                lock (_stateLock)
+                {
+                    _started = false;
+                }
+
+                throw;
+            }
+        }
+
         // Deploy topology (exchanges, queues, bindings) to the broker.
         if (_topology is not null)
         {
@@ -371,6 +392,24 @@ internal sealed partial class BareWireBusControl : IBusControl
 
             budget.Token.ThrowIfCancellationRequested();
         }
+    }
+
+    // The policies are indexed like _endpointBindings. A binding without consumers is skipped by the endpoint
+    // start loop, so its delayed redelivery never runs and does not make the start fail fast.
+    private TransportStartContext CreateTransportStartContext(DelayedRedeliveryPolicy?[] policies)
+    {
+        List<string>? endpoints = null;
+        for (int index = 0; index < _endpointBindings.Count; index++)
+        {
+            EndpointBinding binding = _endpointBindings[index];
+            if (policies[index] is null
+                || (binding.Consumers.Count == 0 && binding.RawConsumers.Count == 0 && binding.SagaTypes.Count == 0))
+                continue;
+
+            (endpoints ??= []).Add(binding.EndpointName);
+        }
+
+        return new TransportStartContext(endpoints ?? []);
     }
 
     /// <summary>

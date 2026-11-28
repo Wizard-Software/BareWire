@@ -87,6 +87,24 @@ transport.Host("amqp://broker.internal:5672/", h =>
 });
 ```
 
+### Bus start
+
+The bus opens both connections (`BareWire-consume`, then `BareWire-publish`) in `StartAsync`, so
+`StartAsync` performs two connection handshakes and every bus holds both connections from start — also a
+service that only publishes or only consumes, and a bus without receive endpoints that never publishes.
+
+- When at least one receive endpoint with consumers uses delayed redelivery, a failure to open either
+  connection fails `StartAsync` with `BareWireTransportException` (the original error is its
+  `InnerException`). The connection opened by that attempt is closed and the bus stays stopped. Each of
+  the two opens is bounded by the RabbitMQ client's connection timeout plus its handshake timeout, and
+  closing a connection from the failed attempt can add up to about 11 seconds, so pass a cancellation
+  token to `StartAsync` as the hard bound.
+- Otherwise both opens together are bounded by `DelayedRedeliveryConfirmTimeout`. A failure or timeout is
+  logged as a warning (exception type names only), the bus starts anyway, and a connection that is not
+  open yet opens on first use.
+- Cancelling `StartAsync` always surfaces as `OperationCanceledException`. `ConnectionTimeout` does not
+  bound these opens.
+
 ### Connection recovery and health
 
 The client recovers a lost connection automatically, retrying every 5 seconds. After recovery it

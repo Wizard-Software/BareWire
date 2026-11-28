@@ -1036,12 +1036,16 @@ internal sealed partial class RabbitMqTransportAdapter
     }
 
     private async Task EnsureConnectedAsync(CancellationToken cancellationToken)
+        => await EnsureConnectedCoreAsync(cancellationToken).ConfigureAwait(false);
+
+    // Returns the connection this call opened and stored, or null when an open connection already existed.
+    private async Task<IConnection?> EnsureConnectedCoreAsync(CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         if (_connection is { IsOpen: true })
         {
-            return;
+            return null;
         }
 
         // Dispose wakes a caller that waits for the lock or is creating the connection. The caller's own token
@@ -1064,22 +1068,37 @@ internal sealed partial class RabbitMqTransportAdapter
 
             if (_connection is { IsOpen: true })
             {
-                return;
+                return null;
             }
 
             // Built only now, after the lock and the IsOpen re-check, by the logic shared with the publish connection.
             ConnectionFactory factory = BuildConnectionFactory(ConsumeConnectionName);
 
             IConnection connection;
+            Task<IConnection>? openTask = null;
             try
             {
-                connection = await CreateConnection(factory, linked.Token).ConfigureAwait(false);
+                openTask = CreateConnection(factory, linked.Token);
+
+                // Bounded by the caller's token even when the client does not honour it (the advisory start limit
+                // travels in it). A dispose still reaches the seam through linked.Token only, so a dispose behaves
+                // exactly as before.
+                connection = await openTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+                // A caller's cancellation that fired while the seam ran wins over a connection delivered at the
+                // same moment.
+                cancellationToken.ThrowIfCancellationRequested();
             }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested && Volatile.Read(ref _disposed) != 0)
+            catch (Exception)
             {
+                AbandonConsumeOpen(openTask);
+
                 // The client may wrap the cancellation raised by the dispose token (for example in
                 // BrokerUnreachableException); the caller sees one exception type whatever the client threw.
-                throw new ObjectDisposedException(GetType().FullName);
+                ObjectDisposedException.ThrowIf(
+                    !cancellationToken.IsCancellationRequested && Volatile.Read(ref _disposed) != 0, this);
+
+                throw;
             }
 
             AttachConnectionLogging(connection, ConsumeConnectionName);
@@ -1099,12 +1118,55 @@ internal sealed partial class RabbitMqTransportAdapter
             }
 
             LogConnectionEstablished(connection.Endpoint.HostName, connection.Endpoint.Port);
+            return connection;
         }
         finally
         {
             _connectionLock.Release();
         }
     }
+
+    // Same rule as OpenPublishConnectionAsync: an abandoned seam task that is still running or already delivered a
+    // connection goes to a tracked background close, a faulted one is only observed.
+    private void AbandonConsumeOpen(Task<IConnection>? openTask)
+    {
+        if (openTask is null)
+        {
+            return;
+        }
+
+        if (!openTask.IsCompleted || openTask.IsCompletedSuccessfully)
+        {
+            TrackPendingClose(CloseLateConsumeConnectionAsync(openTask));
+        }
+        else
+        {
+            ObserveAbandoned(openTask);
+        }
+    }
+
+    // Never throws: closes a consume connection the seam delivers after the caller stopped waiting.
+    private async Task CloseLateConsumeConnectionAsync(Task<IConnection> pendingOpen)
+    {
+        try
+        {
+            IConnection late = await pendingOpen.ConfigureAwait(false);
+            await CloseAndDisposeConnectionAsync(late).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // The seam honoured the token after all: no connection exists.
+        }
+        catch (Exception ex)
+        {
+            // Type only: the message of a connection failure can carry the broker URI.
+            LogLateConsumeConnectionOpenFailed(ex.GetType().Name);
+        }
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "Opening the RabbitMQ consume connection failed after the caller stopped waiting ({ExceptionType}).")]
+    private partial void LogLateConsumeConnectionOpenFailed(string exceptionType);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "RabbitMQ connection established to {Host}:{Port}.")]
     private partial void LogConnectionEstablished(string host, int port);
