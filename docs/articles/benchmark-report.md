@@ -252,6 +252,132 @@ much larger than 4 KB with high fan-out become a real workload.
 
 ---
 
+## Delayed redelivery
+
+These results cover the delayed redelivery stage of the receive endpoint: whether an endpoint without the
+stage pays anything, what the stage costs per message, and how a retry storm behaves. All numbers come from
+out-of-process BenchmarkDotNet runs. B/op values come from the JSON export (`BytesAllocatedPerOperation`),
+because the markdown table rounds kilobytes.
+
+**Environment.** Apple M3 Max, 14 cores, 36 GB, macOS 27.2.1 (Darwin 27.2.0), .NET SDK 10.0.404, runtime
+.NET 10.0.15 (Arm64 RyuJIT), BenchmarkDotNet 0.15.8, Release.
+Job: `LaunchCount=1, WarmupCount=3, IterationCount=15`, with the memory diagnoser on.
+
+**Method.** The "before" tree is the base commit of the change plus the comparison benchmark file, which uses
+only types that exist there. The "after" tree is the change itself. Each tree was built once in its own
+checkout. The runs alternate after, before, before, after. A fixed CPU noise reference ran
+in every run. Its mean differed by 0.47% (sequential) and 0.88% (ordered) between the two trees, below the 5% drift threshold, so no repeat
+was needed. The reference detects clock and CPU drift only, not GC or memory drift.
+
+### Endpoint without the stage: before and after
+
+| Benchmark | Before (run 1 / run 2) | After (run 1 / run 2) | Allocation | Time per message |
+|-----------|------------------|-----------------|------------|------------------|
+| Runner consume + ack, sequential | 1,487 / 1,487 B; 3,816.9 / 3,553.4 ns | 1,487 / 1,487 B; 3,932.7 / 3,837.0 ns | equal | +5.4%, inside a confidence interval of about ±10–21% |
+| Runner consume + ack, ordered, 4 lanes | 1,521 / 1,624 B; 4,458.1 / 4,749.1 ns | 1,624 / 1,625 B; 4,692.5 / 4,722.6 ns | 1,624 B in both trees; one before run measured 1,521 B | +2.3% (runs of one tree differ by up to 6.5%) |
+| RabbitMQ inbound header mapping, first delivery | 1,336 B; 213.7 / 213.5 ns | 1,336 B; 211.7 / 219.0 ns | equal | within noise |
+| `ConsumeAndAck_CoreOnly` | 0 B; 113.1 / 105.9 ns | 0 B; 105.9 / 109.4 ns | equal | within noise |
+| `Consume_SingleBinding` (in-memory transport) | 154 B; 583.8 / 570.1 ns | 154 B; 577.8 / 573.7 ns | equal | −0.2% |
+
+The two RabbitMQ and Core-only rows show the sequential configuration; those benchmarks do not depend on ordering.
+
+Allocation for the ordered runner is bimodal: a single run measures either about 1,521 B or about 1,624 B, in
+both trees. The most common value is 1,624 B before and after the change.
+
+Each runner iteration processes 10,000 messages in a single invocation, about 40 ms. For the sequential runner
+the 99.9% confidence interval is therefore up to about ±21% of the mean, so that row cannot resolve a time
+difference below about 20%. The ordered runner has a tight interval within each run; two runs of the same tree
+differ by up to 6.5%, following the allocation mode. Every before/after pair of the ordered runner is within
++6%, so its +2.3% is the stronger evidence for the runner path. The absolute gates still hold:
+`ConsumeAndAck_CoreOnly` allocates 0 B at about 9 million messages per second, and `Consume_SingleBinding`
+allocates 154 B at about 1.7 million messages per second.
+The full receive endpoint runner allocates about 1.5 KB per message both before and after the change; that
+figure predates the change. An endpoint without delayed redelivery therefore pays no measurable allocation or
+throughput cost, within the resolution of these runs (about 6% for the ordered runner).
+
+### Cost of the stage and its `Items` keys
+
+10,000 messages per operation, raw consumer, levels of 1 s and 5 s. Each row shows two runs.
+
+| Benchmark | B/op | Mean |
+|-----------|------|------|
+| No stage, success (baseline) | 1,487 | 3,674.8 / 3,606.7 ns |
+| Stage, success, first delivery | 1,607 | 4,019.3 / 3,835.6 ns |
+| Stage, success, delayed copy (level counter only) | 1,607 | 4,090.0 / 3,888.9 ns |
+| Stage, success, broker requeue (redelivered flag only) | 1,607 | 3,877.0 / 3,987.8 ns |
+| Outbox, no stage, success | 2,231 | 4,402.1 / 4,259.4 ns |
+| Outbox, stage, success, first delivery | 2,135 | 4,301.3 / 4,354.1 ns |
+| Outbox, stage, success, delayed copy | 2,135 | 4,217.8 / 4,259.3 ns |
+| No stage, failure | 8,719 | 28,483.8 / 29,007.6 ns |
+| Stage, failure, copy scheduled | 5,735 | 21,904.6 / 23,154.3 ns |
+| No stage, failure, with `ActivityListener` | 9,191 | 28,884.1 / 28,212.9 ns |
+| Stage, failure, copy scheduled, with `ActivityListener` | 6,935 | 22,233.9 / 24,068.1 ns |
+
+- The stage adds 120 B per message on an endpoint without Outbox: it creates the `Items` dictionary. The
+  budget is 256 B.
+- With Outbox the stage creates the dictionary and the Outbox key reuses it. The combination allocates 96 B
+  less than Outbox alone. The budget is 8 B.
+- A probe read the dictionary at the measuring point. A first delivery holds 1 key, a copy or a broker requeue
+  holds 2, and Outbox with a copy holds 3. The capacity is 3 in every case, so no variant triggers a resize.
+- On failure, the two endpoints run different pipelines. Without the stage, a dead-letter middleware catches,
+  logs and rethrows every failure. With the stage, that middleware is not in the chain and the stage settles the
+  failure itself. The failure rows therefore compare whole pipelines: 5,735 B with the stage against 8,719 B
+  without it. They do not isolate the cost of the stage.
+- With an `ActivityListener` subscribed, the failure path without the stage costs 472 B more. That is the
+  consume span started by the benchmark's own counting instrumentation. With the stage it costs 1,200 B more,
+  so about 728 B is attributable to the stage span.
+- Instrumentation counters confirm the path was active: 200,000 failures and 200,000 delayed redeliveries
+  were recorded on the stage variant.
+
+### Retry storm
+
+10,000 messages, ordered with 4 lanes. Every message fails on all three deliveries (first delivery and two
+levels) and is then dead-lettered.
+
+| Variant | Copy confirm | Mean per message | B per message | B per delivery |
+|---------|--------------|------------------|---------------|----------------|
+| No stage, failure (one delivery) | 0 ms | 19,183.1 ns | 8,758 | 8,758 |
+| Retry storm, two levels | 0 ms | 45,337.4 ns | 17,321 | 5,773.7 |
+| Retry storm, two levels, Outbox | 0 ms | 57,472.7 ns | 24,929 | 8,309.7 |
+| Retry storm, two levels | 2 ms | 1,799,838.4 ns | not comparable | not comparable |
+| Retry storm, two levels, Outbox | 2 ms | 1,732,995.9 ns | not comparable | not comparable |
+
+- With a 0 ms copy confirm, each storm delivery allocates 5,773.7 B. That is 2,984 B less than one failed
+  delivery on an endpoint without the stage (8,758 B), which stays under the budget of 768 B above it. The
+  baseline includes the dead-letter rethrow, which the stage path does not run, so this comparison cannot
+  detect a stage cost below about 3 KB.
+- A closer, though not isolating, reference is a single failed delivery that only schedules a copy (5,735 B,
+  sequential endpoint). A storm delivery is on average two copy settlements and one dead-letter by the stage. Each storm delivery costs about 39 B more, which is the same as the ordered
+  baseline costs over the sequential one (8,758 B against 8,719 B). This is consistent with no extra allocation
+  per retry; it compares two benchmark classes, so it is informational only.
+- With a 2 ms confirm, throughput is set by the confirm round trip: about 1,700 deliveries per second
+  across 4 lanes.
+- The 2 ms rows include a timer allocation in the fake transport, so their B/op values are not comparable.
+
+### RabbitMQ inbound headers of a delayed copy
+
+| Benchmark | Entries / capacity | B/op | Mean |
+|-----------|--------------------|------|------|
+| First delivery | 12 / 17 | 1,336 | 231.6 ns |
+| Delayed copy with `x-death` | 21 / 37 | 2,712 | 478.3 ns |
+| Building copy headers (send side) | 9 / 17 (7 on the wire) | 1,304 | 350.6 ns |
+
+A delayed copy costs 1,376 B and about 250 ns more to map than a first delivery. The extra cost comes from
+the dead-letter headers the broker adds. It applies only to redelivered messages.
+
+### Not covered
+
+The inbox is not measured here. The in-memory inbox store is not on the receive endpoint path; the inbox runs
+in the EF Core middleware, so an in-process measurement without a database is not possible.
+
+Reproduce, in a checkout with a single copy of the benchmark project:
+
+```bash
+dotnet run --project tests/BareWire.Benchmarks/ -c Release -- --filter '*DelayedRedelivery*' --exporters json markdown
+```
+
+---
+
 ## Measurement conditions and caveats
 
 - **Machine.** Developer laptop, Apple M3 Max, 14 cores. BenchmarkDotNet could not raise the process
