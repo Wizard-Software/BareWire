@@ -149,6 +149,28 @@ internal sealed partial class PoisonContract
     }
 
     /// <summary>
+    /// Read-only query: would a <see cref="SettlementAction.Nack"/> of the message with the given identifier park the
+    /// head, as <see cref="HandleOutcomeAsync"/> would decide? Mirrors its counting without touching any state, so it
+    /// can be asked before the outcome is known. Always <see langword="false"/> when the contract is disabled or the
+    /// identifier is empty (an untracked head is never parked).
+    /// </summary>
+    /// <param name="messageId">The raw message identifier of the head; may be <see langword="null"/> or empty.</param>
+    /// <returns><see langword="true"/> when the next Nack of this head reaches the parking threshold.</returns>
+    internal bool WouldParkOnNack(string? messageId)
+    {
+        if (_maxDeliveryAttempts == 0 || string.IsNullOrEmpty(messageId))
+        {
+            return false;
+        }
+
+        int attempts = string.Equals(messageId, _currentHeadMessageId, StringComparison.Ordinal)
+            ? _currentHeadAttempts + 1
+            : 1;
+
+        return attempts >= _maxDeliveryAttempts;
+    }
+
+    /// <summary>
     /// Attempts to durably park the head message. Returns <see langword="true"/> when the head
     /// is permanently resolved (lane may advance); <see langword="false"/> when C3 prevents
     /// release (lane must NOT advance).

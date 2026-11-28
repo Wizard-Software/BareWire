@@ -39,8 +39,8 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
 
     /// <inheritdoc />
     /// <exception cref="BareWireConfigurationException">
-    /// <paramref name="headerName"/> is a header only the transport may write (the delayed redelivery counters
-    /// or <c>BW-Redelivered</c>).
+    /// <paramref name="headerName"/> is a header only the transport may write (the delayed redelivery counters,
+    /// <c>BW-Redelivered</c> or <c>BW-RedeliveryCount</c>).
     /// </exception>
     public void MapCorrelationId(string headerName)
     {
@@ -51,8 +51,8 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
 
     /// <inheritdoc />
     /// <exception cref="BareWireConfigurationException">
-    /// <paramref name="headerName"/> is a header only the transport may write (the delayed redelivery counters
-    /// or <c>BW-Redelivered</c>).
+    /// <paramref name="headerName"/> is a header only the transport may write (the delayed redelivery counters,
+    /// <c>BW-Redelivered</c> or <c>BW-RedeliveryCount</c>).
     /// </exception>
     public void MapMessageType(string headerName)
     {
@@ -63,8 +63,8 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
 
     /// <inheritdoc />
     /// <exception cref="BareWireConfigurationException">
-    /// Either name is a header only the transport may write (the delayed redelivery counters or
-    /// <c>BW-Redelivered</c>); the comparison ignores letter case.
+    /// Either name is a header only the transport may write (the delayed redelivery counters,
+    /// <c>BW-Redelivered</c> or <c>BW-RedeliveryCount</c>); the comparison ignores letter case.
     /// </exception>
     public void MapHeader(string bareWireHeader, string transportHeader)
     {
@@ -84,13 +84,18 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
         ShouldIgnoreUnmapped = ignore;
     }
 
-    // Headers written only by the transport: the delayed redelivery counters (on republish) and the redelivered
-    // flag (stamped by the consumer). A mapping naming one of them would let a publisher-controlled wire header
-    // be mapped onto it, or let the outbound path write it.
+    // The in-memory transport's redelivery signal. The core reads it (next to BW-Redelivered) to decide whether a
+    // delivery is a redelivery, so a mapping onto it would let a producer forge the redelivered marker.
+    private const string InMemoryRedeliveryCountHeaderName = "BW-RedeliveryCount";
+
+    // Headers written only by the transport: the delayed redelivery counters (on republish), the redelivered
+    // flag (stamped by the consumer) and the in-memory redelivery count. A mapping naming one of them would let a
+    // publisher-controlled wire header be mapped onto it, or let the outbound path write it.
     private static bool IsTransportOwnedHeader(string name) =>
         name.Equals(DelayedRedeliveryHeaders.Count, StringComparison.OrdinalIgnoreCase) ||
         name.Equals(DelayedRedeliveryHeaders.Deferrals, StringComparison.OrdinalIgnoreCase) ||
-        name.Equals(RabbitMqHeaderMapper.RedeliveredHeaderName, StringComparison.OrdinalIgnoreCase);
+        name.Equals(RabbitMqHeaderMapper.RedeliveredHeaderName, StringComparison.OrdinalIgnoreCase) ||
+        name.Equals(InMemoryRedeliveryCountHeaderName, StringComparison.OrdinalIgnoreCase);
 
     private static void ThrowIfTransportOwned(string name, string configuredValue)
     {

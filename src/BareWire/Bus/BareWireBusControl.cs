@@ -102,7 +102,8 @@ internal sealed partial class BareWireBusControl : IBusControl
         // Delayed redelivery is validated here, after the retry validation and before the bus is marked started,
         // so a rejected configuration has no side effects. Startup only. The validated policies are indexed like
         // _endpointBindings and are the instances the endpoint stage must receive (never materialized again).
-        // The result is unused until the endpoint stage gains its policy parameter; do not delete it as dead code.
+        // Each runner below receives the policy of its own binding (same index), so the endpoint stage works with the
+        // validated instance and the configuration is never materialized a second time.
         DelayedRedeliveryPolicy?[] delayedRedeliveryPolicies = DelayedRedeliveryStartupValidator.Validate(
             _endpointBindings, _adapter!, _delayedRedeliveryConstraints, _logger);
 
@@ -146,8 +147,11 @@ internal sealed partial class BareWireBusControl : IBusControl
 
         // Saga dispatchers are injected via constructor — shared across all endpoints.
         // Each endpoint's ReceiveEndpointRunner filters to only the dispatchers relevant to it.
-        foreach (EndpointBinding binding in _endpointBindings)
+        // Indexed loop: the validated policies are indexed like _endpointBindings, and a binding without any
+        // consumer is skipped below, so a separate counter would drift from the binding index.
+        for (int index = 0; index < _endpointBindings.Count; index++)
         {
+            EndpointBinding binding = _endpointBindings[index];
             if (binding.Consumers.Count == 0
                 && binding.RawConsumers.Count == 0
                 && binding.SagaTypes.Count == 0)
@@ -208,7 +212,8 @@ internal sealed partial class BareWireBusControl : IBusControl
                 _loggerFactory.CreateLogger<ReceiveEndpointRunner>(),
                 _sagaDispatchers,
                 _loggerFactory,
-                mtDeserializer);
+                mtDeserializer,
+                delayedRedeliveryPolicy: delayedRedeliveryPolicies[index]);
 
             _consumeTasks.Add(Task.Run(() => runner.RunAsync(consumeToken), CancellationToken.None));
         }

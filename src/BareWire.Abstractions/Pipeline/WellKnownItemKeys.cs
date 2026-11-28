@@ -25,10 +25,10 @@ public static class WellKnownItemKeys
     public const string DelayedRedeliveryActive = "redelivery:delayed-active";
 
     /// <summary>
-    /// Whether the transport has delivered this message before. Framework-only: written by the transport
-    /// adapter from its own redelivery signal (for example the broker's redelivered flag, or an in-memory
-    /// delivery counter) and never from wire headers. It is written only on endpoints with an active
-    /// delayed-redelivery stage, together with <see cref="DelayedRedeliveryActive"/>; on other endpoints
+    /// Whether the transport has delivered this message before. Framework-only: written by the core receive
+    /// endpoint runner from the transport's own redelivery signal (for example the broker's redelivered flag
+    /// stamped as a header, or an in-memory delivery counter header) and never from wire headers. It is written
+    /// only on endpoints with an active delayed-redelivery stage, together with <see cref="DelayedRedeliveryActive"/>; on other endpoints
     /// the key is absent.
     /// </summary>
     public const string Redelivered = "transport:redelivered";

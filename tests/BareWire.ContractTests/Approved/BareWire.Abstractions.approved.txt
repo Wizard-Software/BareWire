@@ -447,6 +447,13 @@ namespace BareWire.Abstractions.Exceptions
         public int ActualVersion { get; }
         public int ExpectedVersion { get; }
     }
+    public sealed class DelayedRedeliveryRejectedException : BareWire.Abstractions.Exceptions.BareWireException
+    {
+        public DelayedRedeliveryRejectedException(string endpointName, int level, string reason, System.Exception? innerException = null) { }
+        public string EndpointName { get; }
+        public int Level { get; }
+        public string Reason { get; }
+    }
     public sealed class InboxClaimActiveException : BareWire.Abstractions.Exceptions.BareWireException
     {
         public InboxClaimActiveException(string messageId, string endpointName) { }

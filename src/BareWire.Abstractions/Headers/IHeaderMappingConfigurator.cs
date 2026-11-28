@@ -16,7 +16,8 @@ public interface IHeaderMappingConfigurator
     /// </param>
     /// <exception cref="BareWire.Abstractions.Exceptions.BareWireConfigurationException">
     /// A transport may reserve header names it writes itself and reject them; for example, the RabbitMQ
-    /// transport rejects its delayed redelivery counter headers and <c>BW-Redelivered</c> in any letter case.
+    /// transport rejects its delayed redelivery counter headers, <c>BW-Redelivered</c> and <c>BW-RedeliveryCount</c>
+    /// in any letter case.
     /// </exception>
     void MapCorrelationId(string headerName);
 
@@ -29,7 +30,8 @@ public interface IHeaderMappingConfigurator
     /// </param>
     /// <exception cref="BareWire.Abstractions.Exceptions.BareWireConfigurationException">
     /// A transport may reserve header names it writes itself and reject them; for example, the RabbitMQ
-    /// transport rejects its delayed redelivery counter headers and <c>BW-Redelivered</c> in any letter case.
+    /// transport rejects its delayed redelivery counter headers, <c>BW-Redelivered</c> and <c>BW-RedeliveryCount</c>
+    /// in any letter case.
     /// </exception>
     void MapMessageType(string headerName);
 
@@ -40,7 +42,8 @@ public interface IHeaderMappingConfigurator
     /// <param name="transportHeader">The corresponding transport-level header name.</param>
     /// <exception cref="BareWire.Abstractions.Exceptions.BareWireConfigurationException">
     /// A transport may reserve header names it writes itself and reject them; for example, the RabbitMQ
-    /// transport rejects its delayed redelivery counter headers and <c>BW-Redelivered</c> in any letter case.
+    /// transport rejects its delayed redelivery counter headers, <c>BW-Redelivered</c> and <c>BW-RedeliveryCount</c>
+    /// in any letter case.
     /// </exception>
     void MapHeader(string bareWireHeader, string transportHeader);
 
