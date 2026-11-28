@@ -1,8 +1,9 @@
+using System.Diagnostics;
 using BareWire.Abstractions;
 using BareWire.Abstractions.Exceptions;
+using BareWire.Abstractions.Observability;
 using BareWire.Abstractions.Pipeline;
 using BareWire.Abstractions.Transport;
-using BareWire.Pipeline;
 using Microsoft.Extensions.Logging;
 
 namespace BareWire.DelayedRedelivery;
@@ -15,7 +16,7 @@ namespace BareWire.DelayedRedelivery;
 /// settlement of the original. One instance per runner; the only state is the saturating backoff streak.
 /// </summary>
 /// <remarks>
-/// The stage is total: <see cref="SettleFailureAsync"/> never throws for a failure of its own and always returns a
+/// The stage is total: <c>SettleFailureAsync</c> never throws for a failure of its own and always returns a
 /// <see cref="SettlementAction"/>. Every log it writes carries the endpoint name, the message identifier as a
 /// <see cref="Guid"/> and the correlation identifier as a <see cref="Guid"/>?, never a raw header value, a payload
 /// or exception text.
@@ -38,6 +39,7 @@ internal sealed partial class DelayedRedeliveryStage
     private readonly Func<MessageContext, Exception, Task> _onDeadLetter;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
+    private readonly IBareWireInstrumentation _instrumentation;
 
     // Consecutive ambiguous outcomes, saturating at MaxBackoffExponent; shared by all lanes of the endpoint.
     private int _ambiguousStreak;
@@ -49,6 +51,18 @@ internal sealed partial class DelayedRedeliveryStage
         Func<MessageContext, Exception, Task> onDeadLetter,
         ILogger logger,
         TimeProvider timeProvider)
+        : this(policy, transport, endpointName, onDeadLetter, logger, timeProvider, new NullInstrumentation())
+    {
+    }
+
+    internal DelayedRedeliveryStage(
+        DelayedRedeliveryPolicy policy,
+        IDelayedRedeliveryTransport transport,
+        string endpointName,
+        Func<MessageContext, Exception, Task> onDeadLetter,
+        ILogger logger,
+        TimeProvider timeProvider,
+        IBareWireInstrumentation instrumentation)
     {
         Policy = policy ?? throw new ArgumentNullException(nameof(policy));
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
@@ -56,6 +70,7 @@ internal sealed partial class DelayedRedeliveryStage
         _onDeadLetter = onDeadLetter ?? throw new ArgumentNullException(nameof(onDeadLetter));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
+        _instrumentation = instrumentation ?? throw new ArgumentNullException(nameof(instrumentation));
     }
 
     /// <summary>Gets the policy this stage applies (the same instance the runner was given).</summary>
@@ -93,9 +108,8 @@ internal sealed partial class DelayedRedeliveryStage
     }
 
     /// <summary>
-    /// Settles a message whose processing failed. Never throws for a failure of its own: an unexpected failure or an
-    /// ambiguous republish outcome ends in a backoff and <see cref="SettlementAction.Requeue"/>, and a cancellation
-    /// by <paramref name="stopToken"/> ends in an immediate <see cref="SettlementAction.Requeue"/>.
+    /// Settles a message whose processing failed, without a message type or a consume span (the type is reported as
+    /// <c>unknown</c>). Equivalent to the full overload with <c>"unknown"</c> and a <see langword="null"/> span.
     /// </summary>
     /// <param name="message">The failed inbound message (borrowed; the caller releases it).</param>
     /// <param name="context">The consume context, or <see langword="null"/> when it was never built.</param>
@@ -103,30 +117,78 @@ internal sealed partial class DelayedRedeliveryStage
     /// <param name="isPoison">Whether the ordered-path poison contract would park this message on a Nack.</param>
     /// <param name="stopToken">The runner's stop token.</param>
     /// <returns>The settlement of the original message.</returns>
+    internal ValueTask<SettlementAction> SettleFailureAsync(
+        InboundMessage message,
+        MessageContext? context,
+        Exception exception,
+        bool isPoison,
+        CancellationToken stopToken) =>
+        SettleFailureAsync(message, context, exception, isPoison, "unknown", consumeActivity: null, stopToken);
+
+    /// <summary>
+    /// Settles a message whose processing failed. Never throws for a failure of its own: an unexpected failure or an
+    /// ambiguous republish outcome ends in a backoff and <see cref="SettlementAction.Requeue"/>, and a cancellation
+    /// by <paramref name="stopToken"/> ends in an immediate <see cref="SettlementAction.Requeue"/>. The whole
+    /// settlement runs inside a <c>delayed_redelivery</c> span (when the source has listeners) that is a sibling of
+    /// the consume span, linked to it.
+    /// </summary>
+    /// <param name="message">The failed inbound message (borrowed; the caller releases it).</param>
+    /// <param name="context">The consume context, or <see langword="null"/> when it was never built.</param>
+    /// <param name="exception">The failure that left the pipeline.</param>
+    /// <param name="isPoison">Whether the ordered-path poison contract would park this message on a Nack.</param>
+    /// <param name="messageType">The message type reported to instrumentation.</param>
+    /// <param name="consumeActivity">
+    /// The already stopped consume span (its context and parent stay readable after <c>Stop()</c>), or
+    /// <see langword="null"/> when no consume span was started.
+    /// </param>
+    /// <param name="stopToken">The runner's stop token.</param>
+    /// <returns>The settlement of the original message.</returns>
     internal async ValueTask<SettlementAction> SettleFailureAsync(
         InboundMessage message,
         MessageContext? context,
         Exception exception,
         bool isPoison,
+        string messageType,
+        Activity? consumeActivity,
         CancellationToken stopToken)
     {
         ArgumentNullException.ThrowIfNull(message);
         ArgumentNullException.ThrowIfNull(exception);
+        ArgumentNullException.ThrowIfNull(messageType);
+
+        // Resolved once and passed down: every log and Record* call below carries the same identifiers.
+        Guid messageId = ResolveMessageId(message, context);
+        Guid? correlationId = ResolveCorrelationId(message, context);
+
+        Activity? activity = DelayedRedeliveryTelemetry.TryStartStage(
+            _endpointName, consumeActivity, _logger, messageId, correlationId, out Activity? previousCurrent, out bool captured);
 
         try
         {
-            return await DecideAsync(message, context, exception, isPoison, stopToken).ConfigureAwait(false);
+            try
+            {
+                return await DecideAsync(
+                    message, context, exception, isPoison, messageType, messageId, correlationId, activity, stopToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+            {
+                return SettlementAction.Requeue;
+            }
+            catch (Exception ex)
+            {
+                // Explicit handling, not a swallow: the stage failed in an unforeseen place, so the state of the
+                // original is unknown. Back off and requeue; the message stays in flight and nothing is lost.
+                LogStageFailed(_logger, _endpointName, messageId, correlationId, ex.GetType().Name);
+                RecordFailed("publish_error", messageId, correlationId);
+                activity?.SetStatus(ActivityStatusCode.Error);
+                return await BackoffThenRequeueAsync(stopToken).ConfigureAwait(false);
+            }
         }
-        catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
+        finally
         {
-            return SettlementAction.Requeue;
-        }
-        catch (Exception ex)
-        {
-            // Explicit handling, not a swallow: the stage failed in an unforeseen place, so the state of the
-            // original is unknown. Back off and requeue; the message stays in flight and nothing is lost.
-            LogStageFailed(_logger, _endpointName, ResolveMessageId(message, context), ResolveCorrelationId(message, context), ex.GetType().Name);
-            return await BackoffThenRequeueAsync(stopToken).ConfigureAwait(false);
+            DelayedRedeliveryTelemetry.TryStopStage(
+                activity, previousCurrent, captured, _logger, _endpointName, messageId, correlationId);
         }
     }
 
@@ -135,6 +197,10 @@ internal sealed partial class DelayedRedeliveryStage
         MessageContext? context,
         Exception exception,
         bool isPoison,
+        string messageType,
+        Guid messageId,
+        Guid? correlationId,
+        Activity? activity,
         CancellationToken stopToken)
     {
         // 1. Shutdown cancellation: the original stays in flight, the policy is not asked.
@@ -146,7 +212,8 @@ internal sealed partial class DelayedRedeliveryStage
         // 2. An active Inbox claim is not a consumer failure: defer to the current level, before filters and poison.
         if (exception is InboxClaimActiveException)
         {
-            return await DeferAsync(message, context, exception, stopToken).ConfigureAwait(false);
+            return await DeferAsync(message, context, exception, messageType, messageId, correlationId, activity, stopToken)
+                .ConfigureAwait(false);
         }
 
         // 3. Poison parking belongs to the poison contract (and its logs).
@@ -158,24 +225,34 @@ internal sealed partial class DelayedRedeliveryStage
         // 4. Policy filters (also exclude deserialization failures, wrapped or not).
         if (!Policy.ShouldRedeliver(exception))
         {
-            return await DeadLetterAsync(message, context, exception, SettlementAction.Nack, stopToken).ConfigureAwait(false);
+            return await DeadLetterAsync(context, exception, SettlementAction.Nack, messageId, correlationId, stopToken)
+                .ConfigureAwait(false);
         }
 
         // 5. Next level, or exhausted.
         int count = ReadLevelCount(message.Headers);
         if (!Policy.TryGetNextLevel(count, out int level, out TimeSpan delay))
         {
-            return await DeadLetterAsync(message, context, exception, SettlementAction.Nack, stopToken).ConfigureAwait(false);
+            RecordExhausted(messageType, exception.GetType().Name, messageId, correlationId);
+            activity?.SetStatus(ActivityStatusCode.Error);
+            return await DeadLetterAsync(context, exception, SettlementAction.Nack, messageId, correlationId, stopToken)
+                .ConfigureAwait(false);
         }
 
         // 6. Republish protocol.
-        return await RedeliverAsync(message, context, exception, level, delay, stopToken).ConfigureAwait(false);
+        return await RedeliverAsync(
+            message, exception, level, delay, isDeferral: false, messageType, messageId, correlationId, context, activity, stopToken)
+            .ConfigureAwait(false);
     }
 
     private async ValueTask<SettlementAction> DeferAsync(
         InboundMessage message,
         MessageContext? context,
         Exception exception,
+        string messageType,
+        Guid messageId,
+        Guid? correlationId,
+        Activity? activity,
         CancellationToken stopToken)
     {
         int count = ReadLevelCount(message.Headers);
@@ -186,27 +263,42 @@ internal sealed partial class DelayedRedeliveryStage
 
         if (deferrals >= MaxDeferralsPerLevel)
         {
-            LogDeferralsExhausted(
-                _logger, _endpointName, ResolveMessageId(message, context), ResolveCorrelationId(message, context), currentLevel);
-            return await DeadLetterAsync(message, context, exception, SettlementAction.Nack, stopToken).ConfigureAwait(false);
+            LogDeferralsExhausted(_logger, _endpointName, messageId, correlationId, currentLevel);
+            RecordExhausted(messageType, nameof(InboxClaimActiveException), messageId, correlationId);
+            activity?.SetStatus(ActivityStatusCode.Error);
+            return await DeadLetterAsync(context, exception, SettlementAction.Nack, messageId, correlationId, stopToken)
+                .ConfigureAwait(false);
         }
 
         if (!Policy.TryGetNextLevel(currentLevel - 1, out int level, out TimeSpan delay))
         {
-            return await DeadLetterAsync(message, context, exception, SettlementAction.Nack, stopToken).ConfigureAwait(false);
+            // Unreachable today (the counter is clamped to the level count); kept complete for safety.
+            RecordExhausted(messageType, nameof(InboxClaimActiveException), messageId, correlationId);
+            activity?.SetStatus(ActivityStatusCode.Error);
+            return await DeadLetterAsync(context, exception, SettlementAction.Nack, messageId, correlationId, stopToken)
+                .ConfigureAwait(false);
         }
 
-        return await RedeliverAsync(message, context, exception, level, delay, stopToken).ConfigureAwait(false);
+        // A counter of 0 plans level 1 like any first redelivery; a positive counter stays on its level (a deferral).
+        return await RedeliverAsync(
+            message, exception, level, delay, isDeferral: count > 0, messageType, messageId, correlationId, context, activity, stopToken)
+            .ConfigureAwait(false);
     }
 
     private async ValueTask<SettlementAction> RedeliverAsync(
         InboundMessage message,
-        MessageContext? context,
         Exception exception,
         int level,
         TimeSpan delay,
+        bool isDeferral,
+        string messageType,
+        Guid messageId,
+        Guid? correlationId,
+        MessageContext? context,
+        Activity? activity,
         CancellationToken stopToken)
     {
+        bool confirmed = false;
         try
         {
             await _transport.RedeliverAsync(message, level, delay, stopToken).ConfigureAwait(false);
@@ -217,43 +309,70 @@ internal sealed partial class DelayedRedeliveryStage
                 Interlocked.Exchange(ref _ambiguousStreak, 0);
             }
 
-            return SettlementAction.Ack;
+            confirmed = true;
         }
         catch (DelayedRedeliveryRejectedException rejected)
         {
             // Unambiguous: the copy does not exist, so the original is dead-lettered. Reject, not Nack,
             // because the message was not parked by the consumer failing but by the republish being refused.
-            LogRejected(
-                _logger, _endpointName, ResolveMessageId(message, context), ResolveCorrelationId(message, context), level, rejected.GetType().Name);
-            return await DeadLetterAsync(message, context, exception, SettlementAction.Reject, stopToken).ConfigureAwait(false);
+            LogRejected(_logger, _endpointName, messageId, correlationId, level, rejected.GetType().Name);
+            RecordFailed(DelayedRedeliveryTelemetry.MapRejection(rejected.Reason), messageId, correlationId);
+            activity?.SetTag(DelayedRedeliveryTelemetry.LevelTag, DelayedRedeliveryTelemetry.BoxedLevel(level));
+            activity?.SetStatus(ActivityStatusCode.Error);
+            return await DeadLetterAsync(context, exception, SettlementAction.Reject, messageId, correlationId, stopToken)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
         {
+            // The copy was not confirmed before shutdown: the original stays in flight.
+            RecordFailed("capacity_wait_cancelled", messageId, correlationId);
+            activity?.SetTag(DelayedRedeliveryTelemetry.LevelTag, DelayedRedeliveryTelemetry.BoxedLevel(level));
             return SettlementAction.Requeue;
         }
         catch (Exception ex)
         {
             // Ambiguous: the copy may or may not exist. Never Ack (it could lose the message) and never DLQ
             // (it could duplicate it): requeue after a growing backoff.
-            LogAmbiguous(
-                _logger, _endpointName, ResolveMessageId(message, context), ResolveCorrelationId(message, context), level, ex.GetType().Name);
+            LogAmbiguous(_logger, _endpointName, messageId, correlationId, level, ex.GetType().Name);
+            RecordFailed(DelayedRedeliveryTelemetry.MapAmbiguous(ex), messageId, correlationId);
+            activity?.SetTag(DelayedRedeliveryTelemetry.LevelTag, DelayedRedeliveryTelemetry.BoxedLevel(level));
+            activity?.SetStatus(ActivityStatusCode.Error);
             return await BackoffThenRequeueAsync(stopToken).ConfigureAwait(false);
         }
+
+        // Only after the copy is confirmed, and outside the try above: a failure here must never reach the
+        // ambiguous-outcome catch, which would requeue the original although its copy exists (a duplicate).
+        if (confirmed)
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                LogScheduled(_logger, _endpointName, messageId, correlationId, level, delay);
+            }
+
+            activity?.SetTag(DelayedRedeliveryTelemetry.LevelTag, DelayedRedeliveryTelemetry.BoxedLevel(level));
+
+            if (isDeferral)
+            {
+                RecordDeferred(messageId, correlationId);
+            }
+            else
+            {
+                RecordScheduled(messageType, level, exception.GetType().Name, messageId, correlationId);
+            }
+        }
+
+        return SettlementAction.Ack;
     }
 
     private async ValueTask<SettlementAction> DeadLetterAsync(
-        InboundMessage message,
         MessageContext? context,
         Exception exception,
         SettlementAction action,
+        Guid messageId,
+        Guid? correlationId,
         CancellationToken stopToken)
     {
-        Guid messageId = ResolveMessageId(message, context);
-        Guid? correlationId = ResolveCorrelationId(message, context);
-        string exceptionType = exception.GetType().Name;
-
-        DeadLetterMiddlewareLogMessages.RoutingToDeadLetter(_logger, messageId, exceptionType);
-        LogRoutedToDeadLetter(_logger, _endpointName, messageId, correlationId, exceptionType);
+        LogRoutedToDeadLetter(_logger, _endpointName, messageId, correlationId, exception.GetType().Name);
 
         if (context is not null)
         {
@@ -273,6 +392,56 @@ internal sealed partial class DelayedRedeliveryStage
         }
 
         return action;
+    }
+
+    // Instrumentation wrappers: one per metric, no lambdas or closures (nothing is allocated on the way). A failing
+    // instrumentation is logged and swallowed explicitly — it must never change the settlement.
+    private void RecordScheduled(string messageType, int level, string errorType, Guid messageId, Guid? correlationId)
+    {
+        try
+        {
+            _instrumentation.RecordDelayedRedelivery(_endpointName, messageType, level, errorType);
+        }
+        catch (Exception ex)
+        {
+            DelayedRedeliveryTelemetry.LogInstrumentationFailed(_logger, _endpointName, messageId, correlationId, ex.GetType().Name);
+        }
+    }
+
+    private void RecordExhausted(string messageType, string errorType, Guid messageId, Guid? correlationId)
+    {
+        try
+        {
+            _instrumentation.RecordDelayedRedeliveryExhausted(_endpointName, messageType, errorType);
+        }
+        catch (Exception ex)
+        {
+            DelayedRedeliveryTelemetry.LogInstrumentationFailed(_logger, _endpointName, messageId, correlationId, ex.GetType().Name);
+        }
+    }
+
+    private void RecordFailed(string reason, Guid messageId, Guid? correlationId)
+    {
+        try
+        {
+            _instrumentation.RecordDelayedRedeliveryFailed(_endpointName, reason);
+        }
+        catch (Exception ex)
+        {
+            DelayedRedeliveryTelemetry.LogInstrumentationFailed(_logger, _endpointName, messageId, correlationId, ex.GetType().Name);
+        }
+    }
+
+    private void RecordDeferred(Guid messageId, Guid? correlationId)
+    {
+        try
+        {
+            _instrumentation.RecordDelayedRedeliveryDeferred(_endpointName, DelayedRedeliveryTelemetry.DeferredReason);
+        }
+        catch (Exception ex)
+        {
+            DelayedRedeliveryTelemetry.LogInstrumentationFailed(_logger, _endpointName, messageId, correlationId, ex.GetType().Name);
+        }
     }
 
     private async ValueTask<SettlementAction> BackoffThenRequeueAsync(CancellationToken stopToken)
@@ -343,8 +512,14 @@ internal sealed partial class DelayedRedeliveryStage
         ILogger logger, string endpointName, Guid messageId, Guid? correlationId, string exceptionType);
 
     [LoggerMessage(
-        Level = LogLevel.Information,
-        Message = "Message {MessageId} (correlation {CorrelationId}) on endpoint {EndpointName} routed to the dead-letter queue by delayed redelivery after {ExceptionType}.")]
+        Level = LogLevel.Debug,
+        Message = "Message {MessageId} (correlation {CorrelationId}) on endpoint {EndpointName} scheduled for delayed redelivery at level {Level} in {Delay}.")]
+    private static partial void LogScheduled(
+        ILogger logger, string endpointName, Guid messageId, Guid? correlationId, int level, TimeSpan delay);
+
+    [LoggerMessage(
+        Level = LogLevel.Error,
+        Message = "Message {MessageId} (correlation {CorrelationId}) on endpoint {EndpointName} routed to dead-letter queue by delayed redelivery after {ExceptionType}.")]
     private static partial void LogRoutedToDeadLetter(
         ILogger logger, string endpointName, Guid messageId, Guid? correlationId, string exceptionType);
 

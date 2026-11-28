@@ -382,7 +382,8 @@ internal sealed partial class ReceiveEndpointRunner
             _binding.EndpointName,
             onDeadLetter: static (_, _) => Task.CompletedTask,
             _logger,
-            _timeProvider);
+            _timeProvider,
+            _instrumentation);
     }
 
     internal async Task RunAsync(CancellationToken cancellationToken)
@@ -938,6 +939,7 @@ internal sealed partial class ReceiveEndpointRunner
             if (_delayedRedeliveryStage is not null)
             {
                 terminatorState.StageFailure = ex;
+                terminatorState.StageConsumeActivity = activity;
             }
         }
         finally
@@ -945,9 +947,22 @@ internal sealed partial class ReceiveEndpointRunner
             if (activity is not null)
             {
                 // Same "{messageType} process" name the span had when it was started after dispatch; messageType
-                // is still "unknown" when dispatch failed before the type was resolved.
-                activity.DisplayName = $"{messageType} process";
-                activity.Dispose();
+                // is still "unknown" when dispatch failed before the type was resolved. A failing ActivityListener
+                // must never leave this method: the settlement continues and the consume loop keeps running.
+                try
+                {
+                    activity.DisplayName = $"{messageType} process";
+                    activity.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Guid? correlationId =
+                        message.Headers.TryGetValue("correlation-id", out string? rawCorrelationId)
+                        && Guid.TryParse(rawCorrelationId, out Guid parsedCorrelationId)
+                            ? parsedCorrelationId
+                            : null;
+                    LogConsumeActivityStopFailed(_binding.EndpointName, msgId, correlationId, ex.GetType().Name);
+                }
             }
         }
 
@@ -998,12 +1013,14 @@ internal sealed partial class ReceiveEndpointRunner
     {
         Exception? failure = terminatorState.StageFailure;
         MessageContext? context = terminatorState.StageContext;
+        Activity? consumeActivity = terminatorState.StageConsumeActivity;
         terminatorState.StageFailure = null;
         terminatorState.StageContext = null;
+        terminatorState.StageConsumeActivity = null;
 
         return failure is null
             ? new ValueTask<SettlementOutcome>(outcome)
-            : SettleStageFailureAsync(message, context, failure, outcome, isPoison, cancellationToken);
+            : SettleStageFailureAsync(message, context, failure, outcome, isPoison, consumeActivity, cancellationToken);
     }
 
     private async ValueTask<SettlementOutcome> SettleStageFailureAsync(
@@ -1012,12 +1029,14 @@ internal sealed partial class ReceiveEndpointRunner
         Exception failure,
         SettlementOutcome outcome,
         bool isPoison,
+        Activity? consumeActivity,
         CancellationToken cancellationToken)
     {
         // The stage is total: it always returns a settlement. The endpoint stop token reaches the transport
         // so a stop never hangs on a republish that waits for capacity.
         SettlementAction action = await _delayedRedeliveryStage!
-            .SettleFailureAsync(message, context, failure, isPoison, cancellationToken)
+            .SettleFailureAsync(
+                message, context, failure, isPoison, outcome.MessageType, consumeActivity, cancellationToken)
             .ConfigureAwait(false);
 
         return outcome with { Action = action };
@@ -1674,6 +1693,10 @@ internal sealed partial class ReceiveEndpointRunner
         public Exception? StageFailure;
         public MessageContext? StageContext;
 
+        // The already stopped consume span of the failed attempt, read-only input of the stage span (parent + link).
+        // Set together with StageFailure, cleared by ApplyStageAsync; Reset deliberately leaves it alone.
+        public Activity? StageConsumeActivity;
+
         internal void Reset(ReceiveEndpointRunner runner, CancellationToken ct)
         {
             _runner = runner;
@@ -2137,6 +2160,12 @@ internal sealed partial class ReceiveEndpointRunner
     [LoggerMessage(Level = LogLevel.Error,
         Message = "Error processing message {MessageId} on endpoint '{EndpointName}'.")]
     private partial void LogConsumerError(string endpointName, string messageId, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "Stopping the consume activity of message {MessageId} (correlation {CorrelationId}) on endpoint " +
+                  "'{EndpointName}' failed ({ExceptionType}); the settlement continues.")]
+    private partial void LogConsumeActivityStopFailed(
+        string endpointName, Guid messageId, Guid? correlationId, string exceptionType);
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Error settling message {MessageId} on endpoint '{EndpointName}' with action {Action}.")]
