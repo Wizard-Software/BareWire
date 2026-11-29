@@ -4,6 +4,7 @@ using System.Globalization;
 using BareWire.Abstractions;
 using BareWire.Abstractions.Configuration;
 using BareWire.Abstractions.Exceptions;
+using BareWire.Abstractions.Pipeline;
 using BareWire.Abstractions.Saga;
 using BareWire.Abstractions.Serialization;
 using BareWire.Abstractions.Topology;
@@ -34,6 +35,7 @@ internal sealed partial class BareWireBusControl : IBusControl
     private readonly IReadOnlyList<ISagaMessageDispatcher> _sagaDispatchers;
     private readonly TimeSpan _drainTimeout;
     private readonly IReadOnlyList<IDelayedRedeliveryIntervalConstraint> _delayedRedeliveryConstraints;
+    private readonly IReadOnlyList<IMessageMiddleware> _configuredMiddleware;
 
     private readonly object _stateLock = new();
     private readonly List<Task> _consumeTasks = [];
@@ -59,8 +61,10 @@ internal sealed partial class BareWireBusControl : IBusControl
         ILoggerFactory loggerFactory,
         IReadOnlyList<ISagaMessageDispatcher> sagaDispatchers,
         BusShutdownOptions? shutdownOptions = null,
-        IReadOnlyList<IDelayedRedeliveryIntervalConstraint>? delayedRedeliveryConstraints = null)
+        IReadOnlyList<IDelayedRedeliveryIntervalConstraint>? delayedRedeliveryConstraints = null,
+        IReadOnlyList<IMessageMiddleware>? configuredMiddleware = null)
     {
+        _configuredMiddleware = configuredMiddleware ?? [];
         _bus = bus ?? throw new ArgumentNullException(nameof(bus));
 
         // The adapter is intentionally nullable (15.3 / C1): a missing transport must produce the
@@ -236,7 +240,8 @@ internal sealed partial class BareWireBusControl : IBusControl
                 _sagaDispatchers,
                 _loggerFactory,
                 mtDeserializer,
-                delayedRedeliveryPolicy: delayedRedeliveryPolicies[index]);
+                delayedRedeliveryPolicy: delayedRedeliveryPolicies[index],
+                configuredMiddleware: _configuredMiddleware);
 
             _consumeTasks.Add(Task.Run(() => runner.RunAsync(consumeToken), CancellationToken.None));
         }

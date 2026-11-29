@@ -210,7 +210,9 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<ILoggerFactory>(),
             [.. sp.GetService<IEnumerable<ISagaMessageDispatcher>>() ?? []],
             sp.GetService<BusShutdownOptions>(),
-            delayedRedeliveryConstraints: [.. sp.GetServices<IDelayedRedeliveryIntervalConstraint>()]));
+            delayedRedeliveryConstraints: [.. sp.GetServices<IDelayedRedeliveryIntervalConstraint>()],
+            configuredMiddleware: [.. sp.GetRequiredService<BusConfigurator>().MiddlewareTypes
+                .Select(type => (IMessageMiddleware)sp.GetRequiredService(type))]));
 
         // IBusControl and IBus both resolve to the same BareWireBusControl singleton.
         services.AddSingleton<IBusControl>(sp => sp.GetRequiredService<BareWireBusControl>());

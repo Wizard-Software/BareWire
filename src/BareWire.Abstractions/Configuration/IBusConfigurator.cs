@@ -55,6 +55,13 @@ public interface IBusConfigurator
     /// Middleware is invoked in registration order for every message received by any endpoint on this bus.
     /// <typeparamref name="T"/> must be registered in the DI container.
     /// </summary>
+    /// <remarks>
+    /// Execution order on a receive endpoint, outermost first: middleware added here (first registered runs
+    /// first), then scoped <see cref="IMessageMiddleware"/> services registered in DI, then the endpoint retry and
+    /// dead-letter (or delayed redelivery) handling, then the consumers. Because it is outermost, this middleware
+    /// runs once per delivered message, not once per retry attempt. A single instance (singleton) is shared by
+    /// all endpoints and by concurrent deliveries, so it must be thread-safe.
+    /// </remarks>
     /// <typeparam name="T">
     /// The middleware implementation type. Must implement <see cref="IMessageMiddleware"/>.
     /// </typeparam>

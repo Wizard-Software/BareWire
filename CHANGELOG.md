@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - RabbitMQ transport: the bus now opens both connections (`BareWire-consume` and `BareWire-publish`) in `StartAsync` instead of on first use. **Behavior change:** a bus with at least one receive endpoint with consumers that uses delayed redelivery fails `StartAsync` with `BareWireTransportException` when the broker is unreachable (the bus stays stopped and the connection opened by the attempt is closed); other buses log a warning after a failure or after `DelayedRedeliveryConfirmTimeout` and keep opening a missing connection on first use. Cancelling `StartAsync` always surfaces as `OperationCanceledException`. Every bus now holds both connections from start, also a service that only publishes or only consumes
 
+### Fixed
+
+- Middleware registered with `IBusConfigurator.AddMiddleware<T>()` (including the built-in partitioner middleware added by `AddPartitionerMiddleware`) never ran for received messages: it was only wired into a pipeline that the receive path does not use. It now runs for every message on every receive endpoint (sequential, ordered and delayed redelivery endpoints, also for redelivered copies). Order, outermost first: middleware added with `AddMiddleware<T>()` in registration order, then scoped `IMessageMiddleware` services from DI, then endpoint retry and dead-letter handling, then the consumers. It runs once per delivered message, not once per retry attempt. **Behavior change:** middleware that was registered but silently ignored before now takes effect; the registered instance is a singleton shared by all endpoints and must be thread-safe
+
 ## [3.1.0] - 2026-11-05
 
 ### Added

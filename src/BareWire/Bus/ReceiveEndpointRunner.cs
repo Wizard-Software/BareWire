@@ -46,6 +46,15 @@ internal sealed partial class ReceiveEndpointRunner
     private readonly MiddlewareChain _staticChain;
     private readonly bool _hasDiMiddleware;
 
+    // Middleware registered through IBusConfigurator.AddMiddleware<T>(): singletons resolved once by the bus.
+    // Pipeline order per message (outermost first):
+    //   configured middleware (registration order) -> scoped DI middleware -> static chain (Retry -> DLQ, or the
+    //   delayed redelivery variant) -> terminator.
+    // Configured middleware is outermost so it runs once per message, not once per retry attempt, and sees the
+    // message before any DI middleware (e.g. the transactional outbox scope) opens. The composed delegate chain is
+    // built once per TerminatorState (see TerminatorState.ConfiguredPipeline), so it costs nothing per message.
+    private readonly IMessageMiddleware[] _configuredMiddleware;
+
     // ── Delayed redelivery (second-level retry) ──────────────────────────────────
     // Null on an endpoint without the feature (no policy, or a policy with zero levels): such an endpoint builds
     // its chains and runs its settlement exactly as before and never touches anything below.
@@ -176,8 +185,10 @@ internal sealed partial class ReceiveEndpointRunner
         ILoggerFactory? loggerFactory = null,
         IMessageDeserializer? massTransitEnvelopeDeserializer = null,
         TimeProvider? timeProvider = null,
-        DelayedRedeliveryPolicy? delayedRedeliveryPolicy = null)
+        DelayedRedeliveryPolicy? delayedRedeliveryPolicy = null,
+        IReadOnlyList<IMessageMiddleware>? configuredMiddleware = null)
     {
+        _configuredMiddleware = configuredMiddleware is { Count: > 0 } ? [.. configuredMiddleware] : [];
         _timeProvider = timeProvider ?? TimeProvider.System;
         _binding = binding;
         _adapter = adapter;
@@ -303,7 +314,6 @@ internal sealed partial class ReceiveEndpointRunner
             // failed, so DeadLetterMiddleware is not part of the chain at all (one DLQ log per message, written by
             // the stage). A redelivered copy that runs a single attempt skips the endpoint retry as well.
             _delayedRedeliveryStage = CreateDelayedRedeliveryStage(delayedRedeliveryPolicy);
-            _sequentialStageState = new TerminatorState();
             _singleAttemptChain = new MiddlewareChain([]);
             _staticChain = new MiddlewareChain(middlewares);
         }
@@ -318,6 +328,13 @@ internal sealed partial class ReceiveEndpointRunner
                 dlqLogger));
 
             _staticChain = new MiddlewareChain(middlewares);
+        }
+
+        // A runner whose stage or configured middleware needs per-runner state owns its sequential terminator state;
+        // otherwise the [ThreadStatic] pool is used. See _sequentialStageState.
+        if (_delayedRedeliveryStage is not null || _configuredMiddleware.Length > 0)
+        {
+            _sequentialStageState = new TerminatorState();
         }
 
         // Probe once at startup to avoid per-message GetServices + ToArray allocation
@@ -846,7 +863,7 @@ internal sealed partial class ReceiveEndpointRunner
                 _binding.EndpointName, _binding.EndpointName, msgId, message.Headers);
 
             terminatorState.Reset(this, cancellationToken);
-            NextMiddleware terminator = terminatorState.InvokeAsync;
+            NextMiddleware terminator = terminatorState.Terminator;
 
             // Build MessageContext for the middleware pipeline.
             await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
@@ -878,9 +895,15 @@ internal sealed partial class ReceiveEndpointRunner
                 ? _staticChain
                 : PrepareStageAttempt(message, context, terminatorState);
 
-            if (diMiddlewares.Length == 0)
+            if (_configuredMiddleware.Length > 0)
             {
-                // Fast path: no DI middleware registered — no intermediate delegate.
+                // Configured (AddMiddleware<T>) middleware runs outermost; the prebuilt pipeline of this terminator
+                // state ends in a step that runs the DI middleware and the chain chosen above.
+                await terminatorState.InvokeConfiguredAsync(context, chain, diMiddlewares).ConfigureAwait(false);
+            }
+            else if (diMiddlewares.Length == 0)
+            {
+                // Fast path: no configured and no DI middleware registered — no intermediate delegate.
                 await chain.InvokeAsync(context, terminator).ConfigureAwait(false);
             }
             else
@@ -1646,6 +1669,18 @@ internal sealed partial class ReceiveEndpointRunner
         }
     }
 
+    // Runs the scoped DI middleware around the chain, then the chain and the terminator.
+    private static Task RunInnerAsync(
+        MessageContext context,
+        IMessageMiddleware[] diMiddlewares,
+        MiddlewareChain chain,
+        NextMiddleware terminator)
+    {
+        return diMiddlewares.Length == 0
+            ? chain.InvokeAsync(context, terminator)
+            : WrapDiMiddleware(diMiddlewares, chain, terminator)(context);
+    }
+
     private static NextMiddleware WrapDiMiddleware(
         IMessageMiddleware[] diMiddlewares,
         MiddlewareChain staticChain,
@@ -1697,12 +1732,70 @@ internal sealed partial class ReceiveEndpointRunner
         // Set together with StageFailure, cleared by ApplyStageAsync; Reset deliberately leaves it alone.
         public Activity? StageConsumeActivity;
 
+        // Per-message inputs of the innermost step of the configured-middleware pipeline; cleared as soon as it runs.
+        private MiddlewareChain? _innerChain;
+        private IMessageMiddleware[]? _innerDiMiddlewares;
+
+        // Built once for the runner this state is bound to (null when the runner has no configured middleware).
+        private NextMiddleware? _configuredPipeline;
+        private ReceiveEndpointRunner? _pipelineRunner;
+
+        // One cached delegate for the lifetime of this state: no per-message method-group allocation.
+        private readonly NextMiddleware _terminator;
+
+        public TerminatorState()
+        {
+            _terminator = InvokeAsync;
+        }
+
+        public NextMiddleware Terminator => _terminator;
+
         internal void Reset(ReceiveEndpointRunner runner, CancellationToken ct)
         {
+            if (!ReferenceEquals(_pipelineRunner, runner))
+            {
+                _pipelineRunner = runner;
+                _configuredPipeline = runner._configuredMiddleware.Length > 0 ? BuildConfiguredPipeline(runner) : null;
+            }
+
             _runner = runner;
             _ct = ct;
             Dispatched = false;
             MessageType = "unknown";
+        }
+
+        private NextMiddleware BuildConfiguredPipeline(ReceiveEndpointRunner runner)
+        {
+            // Innermost step: scoped DI middleware -> chain -> terminator, using this message's inputs.
+            NextMiddleware next = InvokeInnerAsync;
+            IMessageMiddleware[] configured = runner._configuredMiddleware;
+            for (int i = configured.Length - 1; i >= 0; i--)
+            {
+                IMessageMiddleware middleware = configured[i];
+                NextMiddleware capturedNext = next;
+                next = ctx => middleware.InvokeAsync(ctx, capturedNext);
+            }
+
+            return next;
+        }
+
+        internal Task InvokeConfiguredAsync(
+            MessageContext context,
+            MiddlewareChain chain,
+            IMessageMiddleware[] diMiddlewares)
+        {
+            _innerChain = chain;
+            _innerDiMiddlewares = diMiddlewares;
+            return _configuredPipeline!(context);
+        }
+
+        private Task InvokeInnerAsync(MessageContext ctx)
+        {
+            MiddlewareChain chain = _innerChain!;
+            IMessageMiddleware[] diMiddlewares = _innerDiMiddlewares!;
+            _innerChain = null;
+            _innerDiMiddlewares = null;
+            return RunInnerAsync(ctx, diMiddlewares, chain, _terminator);
         }
 
         public async Task InvokeAsync(MessageContext ctx)
