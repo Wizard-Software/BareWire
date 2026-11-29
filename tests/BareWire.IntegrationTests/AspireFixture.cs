@@ -15,6 +15,8 @@ public sealed class AspireFixture : IAsyncLifetime
     private string? _rabbitMqConnectionString;
     private string? _kafkaBootstrapServers;
     private string? _redisConnectionString;
+    private readonly SemaphoreSlim _rabbitMq44Gate = new(1, 1);
+    private string? _rabbitMq44ConnectionString;
 
     public async ValueTask InitializeAsync()
     {
@@ -38,6 +40,43 @@ public sealed class AspireFixture : IAsyncLifetime
     {
         return _rabbitMqConnectionString
             ?? throw new InvalidOperationException("RabbitMQ connection string not available");
+    }
+
+    /// <summary>
+    /// Returns the connection string of the second RabbitMQ broker, pinned to RabbitMQ 4.4, used by tests
+    /// that need features absent from the default broker image (e.g. <c>x-opt-delivery-time</c> on quorum
+    /// queues). The broker is started with the AppHost but awaited only on first use, so suites that do not
+    /// need it pay no extra startup wait.
+    /// </summary>
+    public async Task<string> GetRabbitMq44ConnectionStringAsync(CancellationToken cancellationToken = default)
+    {
+        if (_rabbitMq44ConnectionString is { } cached)
+        {
+            return cached;
+        }
+
+        DistributedApplication app = _app
+            ?? throw new InvalidOperationException("The Aspire application is not started");
+
+        await _rabbitMq44Gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_rabbitMq44ConnectionString is null)
+            {
+                var notifier = app.Services.GetRequiredService<ResourceNotificationService>();
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                cts.CancelAfter(StartupTimeout);
+                await notifier.WaitForResourceHealthyAsync("rmq44", cts.Token);
+                _rabbitMq44ConnectionString = await app.GetConnectionStringAsync("rmq44", cts.Token)
+                    ?? throw new InvalidOperationException("RabbitMQ 4.4 connection string not available");
+            }
+
+            return _rabbitMq44ConnectionString;
+        }
+        finally
+        {
+            _rabbitMq44Gate.Release();
+        }
     }
 
     /// <summary>
@@ -67,6 +106,7 @@ public sealed class AspireFixture : IAsyncLifetime
 
     public async ValueTask DisposeAsync()
     {
+        _rabbitMq44Gate.Dispose();
         if (_app is not null)
         {
             await _app.StopAsync();

@@ -21,6 +21,13 @@ var rabbitmq = builder.AddRabbitMQ("rmq")
             },
         ]);
 
+// Second RabbitMQ broker pinned to 4.4 for the delayed redelivery NativeDeliveryTime integration tests:
+// that strategy needs quorum queues with x-opt-delivery-time support, available from RabbitMQ 4.4.
+// The default "rmq" resource stays on the Aspire default image so the other suites are unaffected.
+builder.AddRabbitMQ("rmq44")
+    .WithManagementPlugin()
+    .WithImageTag("4.4-management");
+
 // Kafka broker for the BareWire.Transport.Kafka integration tests (R1.5).
 // Aspire provisions a single-broker KRaft-mode container; the connection string
 // resolves to the bootstrap-server list (host:port) once the resource is healthy.
