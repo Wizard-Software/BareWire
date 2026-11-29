@@ -2,6 +2,7 @@ using BareWire.Abstractions.Configuration;
 using BareWire.Abstractions.Topology;
 using BareWire.Abstractions.Exceptions;
 using BareWire.Transport.RabbitMQ.Configuration;
+using BareWire.Transport.RabbitMQ.Topology;
 using RabbitMQ.Client;
 
 namespace BareWire.Transport.RabbitMQ;
@@ -90,6 +91,12 @@ internal sealed class RabbitMqTransportOptions
     /// <see langword="null"/> when no topology was configured.
     /// </summary>
     public TopologyDeclaration? Topology { get; set; }
+
+    /// <summary>
+    /// Snapshot of the delayed-redelivery declarations recorded by <see cref="IRabbitMqConfigurator.ConfigureTopology"/>
+    /// (<c>DeclareDelayedRedelivery</c>). The adapter uses it to validate the topology the bus starts with.
+    /// </summary>
+    internal IReadOnlyList<DelayedRedeliveryDeclaration> DelayedRedeliveryDeclarations { get; set; } = [];
 
     /// <summary>
     /// The accumulated receive endpoint configurations produced by

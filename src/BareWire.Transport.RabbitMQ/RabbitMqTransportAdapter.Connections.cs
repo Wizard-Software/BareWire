@@ -78,11 +78,31 @@ internal sealed partial class RabbitMqTransportAdapter
         return EnsurePublishConnectedSlowAsync(boundOpen, cancellationToken);
     }
 
+    // The bus start needs to know whether THIS call opened the connection (only that one is closed when the start
+    // fails). The owner is decided by the call that opens and publishes it, never by a snapshot taken before.
+    private ValueTask<(IConnection Connection, bool OpenedByThisCall)> EnsurePublishConnectedForStartAsync(
+        bool boundOpen, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        if (Volatile.Read(ref _publishConnection) is { IsOpen: true } open)
+        {
+            return new ValueTask<(IConnection Connection, bool OpenedByThisCall)>((open, false));
+        }
+
+        return EnsurePublishConnectedSlowCoreAsync(boundOpen, cancellationToken);
+    }
+
+    private async ValueTask<IConnection> EnsurePublishConnectedSlowAsync(
+        bool boundOpen, CancellationToken cancellationToken) =>
+        (await EnsurePublishConnectedSlowCoreAsync(boundOpen, cancellationToken).ConfigureAwait(false)).Connection;
+
     // boundOpen, or any reopen, limits the lock wait and the open to DelayedRedeliveryConfirmTimeout. The first open
     // from SendBatchAsync stays unbounded (as before the split). Failures map in this order: the caller's
     // cancellation passes through as OperationCanceledException, a dispose becomes ObjectDisposedException, an
-    // elapsed limit becomes TimeoutException; anything else is rethrown unchanged.
-    private async ValueTask<IConnection> EnsurePublishConnectedSlowAsync(
+    // elapsed limit becomes TimeoutException; anything else is rethrown unchanged. OpenedByThisCall is true only
+    // for the branch that opened and published the connection itself.
+    private async ValueTask<(IConnection Connection, bool OpenedByThisCall)> EnsurePublishConnectedSlowCoreAsync(
         bool boundOpen, CancellationToken cancellationToken)
     {
         bool bounded = boundOpen || Volatile.Read(ref _publishConnectionOpenedOnce) != 0;
@@ -117,7 +137,7 @@ internal sealed partial class RabbitMqTransportAdapter
 
             if (Volatile.Read(ref _publishConnection) is { IsOpen: true } existing)
             {
-                return existing;
+                return (existing, false);
             }
 
             // Built only now, so the factory (and a client certificate it loads) is not created for a caller that
@@ -151,7 +171,7 @@ internal sealed partial class RabbitMqTransportAdapter
 
             Volatile.Write(ref _publishConnectionOpenedOnce, 1);
             LogPublishConnectionEstablished(connection.Endpoint.HostName, connection.Endpoint.Port);
-            return connection;
+            return (connection, true);
         }
         finally
         {

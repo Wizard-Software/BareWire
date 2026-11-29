@@ -4,6 +4,7 @@ using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Headers;
 using BareWire.Abstractions.Topology;
 using BareWire.Transport.RabbitMQ.Internal;
+using BareWire.Transport.RabbitMQ.Topology;
 
 namespace BareWire.Transport.RabbitMQ.Configuration;
 
@@ -215,6 +216,11 @@ internal sealed class RabbitMqConfigurator : IRabbitMqConfigurator
         {
             options.Topology = MergeConsumerTopology(options.Topology, consumerTopologyFragments);
         }
+
+        // Defensive copy of the delayed-redelivery declarations, then keep the level queue names private to the
+        // transport. Runs last, so it sees the fully merged topology.
+        options.DelayedRedeliveryDeclarations = _topologyConfigurator?.DelayedRedeliveryDeclarations.ToArray() ?? [];
+        DelayedRedeliveryNameGuard.Validate(options.EndpointConfigurations, options.Topology, options.DelayedRedeliveryDeclarations);
 
         return options;
     }

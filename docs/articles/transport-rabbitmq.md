@@ -210,6 +210,25 @@ How the transport redelivers a message:
 - The longest supported delay is 4 294 967 295 ms (about 49.7 days), the broker `x-message-ttl` limit.
 - Inbox deduplication across redelivery cycles needs a producer-assigned `MessageId`; a message without one is a new message on each cycle from the Inbox point of view.
 
+### Startup topology validation
+
+The level queue names belong to the transport. When the RabbitMQ configuration is built (`AddBareWireRabbitMq`), `BareWireConfigurationException` is thrown when a receive endpoint name is a level queue name or contains `.delayed-redelivery.`, or when the topology declares a level queue twice or differently from `DeclareDelayedRedelivery` (other flags or arguments; the message never contains argument values), binds an exchange to a level queue, or dead-letters another queue into a level queue through the default exchange. These rules catch configuration mistakes; they do not protect against forged messages, because the default exchange still reaches every queue.
+
+When at least one receive endpoint with consumers uses delayed redelivery, `StartAsync` validates the delayed redelivery topology before the topology is deployed: the configuration checks run before any connection opens, the broker checks once both connections are open. The topology rules above run again on the topology the bus deploys, so a topology registered outside the configurator is checked too. `StartAsync` then fails with `BareWireConfigurationException` (the option name is in brackets) and the bus stays stopped when:
+
+- a starting endpoint has no `DeclareDelayedRedelivery` for its queue (`{endpoint}.DelayedRedelivery`);
+- the intervals of `UseDelayedRedelivery` differ from the declared ones (`{endpoint}.DelayedRedelivery.Intervals.Declaration`);
+- the declared endpoint queue has `x-overflow: drop-head` (`{endpoint}.x-overflow`), because a full queue would silently drop the oldest redelivered copy;
+- a level queue that the bus does not deploy itself does not exist on the broker (`DeclareDelayedRedelivery.LevelQueues`, the value lists the missing queues).
+
+With the standard registration the bus deploys the level queues itself, so nothing is checked on the broker. Only level queues missing from the topology the bus deploys (for example queues created by CI/CD or by an operator) are checked with a passive `queue.declare` on the consume connection, one throw-away channel per queue, one queue at a time. Each check is bounded by `DelayedRedeliveryConfirmTimeout`, so the checks add at most (starting endpoints with such level queues) x (up to 20 levels) x `DelayedRedeliveryConfirmTimeout` to the start. A broker failure during the checks fails `StartAsync` with `BareWireTransportException` (constant message, the original error is its `InnerException`, only exception type names are logged), and the connections opened by the attempt are closed, which can add up to about 11 seconds.
+
+Permissions for the check: on RabbitMQ 4.3.1 and later a passive declare needs at least one of `configure`, `write` or `read` on the level queue. Without it the broker refuses the check (403) and the start fails with that `BareWireTransportException`, so if you withhold `read` from level queues (they are never consumed), keep `configure` or `write` on them for the application user.
+
+Startup warnings (logged; the bus still starts): the declared endpoint queue is a classic queue; the declared quorum endpoint queue has no `x-dead-letter-exchange`; `DeclareDelayedRedelivery` sets neither `MaxLength` nor `MaxLengthBytes`.
+
+Not checked: broker policies, the arguments of queues declared outside BareWire and feature flags cannot be read over AMQP 0-9-1, and topology deployed with `IBusControl.DeployTopologyAsync` after the bus has started does not go through the startup checks. Keeping these consistent is the operator's responsibility.
+
 ## Routing semantics
 
 A publisher confirm tells you the broker **accepted** a publication — not that it **routed** it to a

@@ -1,5 +1,6 @@
 using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Transport;
+using BareWire.Transport.RabbitMQ.Topology;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 
@@ -20,6 +21,9 @@ internal sealed partial class RabbitMqTransportAdapter : ITransportStartHook
     {
         ArgumentNullException.ThrowIfNull(context);
 
+        // First step, before any connection exists: a configuration error needs no clean-up.
+        DelayedRedeliveryStartupPlan? plan = EvaluateStartTopology(context);
+
         // Without fail-fast the attempt is advisory: bound it so a black-holed broker does not hold the start.
         using CancellationTokenSource? advisoryLimit = context.FailFastRequired
             ? null
@@ -32,13 +36,16 @@ internal sealed partial class RabbitMqTransportAdapter : ITransportStartHook
         // Only the connection this call opened is ours to close on failure; one that another caller opened
         // (before or during this call, for example IBusControl.DeployTopologyAsync) stays.
         IConnection? consumeOpened = null;
+        IConnection? publishOpened = null;
         try
         {
             consumeOpened = await EnsureConnectedCoreAsync(openToken).ConfigureAwait(false);
 
             // Last step: a publish connection is stored only after a successful open, so a failure never leaves
-            // one from this call behind.
-            await EnsurePublishConnectedAsync(boundOpen: false, openToken).ConfigureAwait(false);
+            // one from this call behind. Ownership is decided by the call that opens it, not by a snapshot.
+            (IConnection publish, bool openedByThisCall) = await EnsurePublishConnectedForStartAsync(
+                boundOpen: false, openToken).ConfigureAwait(false);
+            publishOpened = openedByThisCall ? publish : null;
         }
         catch (Exception ex) when (ex is not ObjectDisposedException)
         {
@@ -69,6 +76,14 @@ internal sealed partial class RabbitMqTransportAdapter : ITransportStartHook
             }
 
             LogStartConnectionsOpenFailed(ex.GetType().Name, ex.GetBaseException().GetType().Name);
+        }
+
+        // Outside the try block above: a configuration error from the broker check must not be turned into a
+        // transport error by its handler. A failure here closes what this call opened.
+        if (plan is not null)
+        {
+            await VerifyStartTopologyAsync(plan, consumeOpened, publishOpened, cancellationToken)
+                .ConfigureAwait(false);
         }
     }
 

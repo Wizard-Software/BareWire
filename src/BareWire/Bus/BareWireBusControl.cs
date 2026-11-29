@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
 using BareWire.Abstractions;
@@ -135,9 +136,10 @@ internal sealed partial class BareWireBusControl : IBusControl
         // here, before topology deployment and before any loop runs.
         if (adapter is ITransportStartHook startHook)
         {
-            TransportStartContext startContext = CreateTransportStartContext(delayedRedeliveryPolicies);
             try
             {
+                // Built inside the try block: a configuration error found here must leave the bus not started too.
+                TransportStartContext startContext = CreateTransportStartContext(delayedRedeliveryPolicies);
                 await startHook.OnBusStartingAsync(startContext, cancellationToken).ConfigureAwait(false);
             }
             catch
@@ -399,6 +401,7 @@ internal sealed partial class BareWireBusControl : IBusControl
     private TransportStartContext CreateTransportStartContext(DelayedRedeliveryPolicy?[] policies)
     {
         List<string>? endpoints = null;
+        Dictionary<string, IReadOnlyList<TimeSpan>>? schedules = null;
         for (int index = 0; index < _endpointBindings.Count; index++)
         {
             EndpointBinding binding = _endpointBindings[index];
@@ -406,10 +409,30 @@ internal sealed partial class BareWireBusControl : IBusControl
                 || (binding.Consumers.Count == 0 && binding.RawConsumers.Count == 0 && binding.SagaTypes.Count == 0))
                 continue;
 
+            IReadOnlyList<TimeSpan> intervals = policies[index]!.Intervals;
+            schedules ??= new Dictionary<string, IReadOnlyList<TimeSpan>>(StringComparer.Ordinal);
+
+            // One schedule per endpoint name: the transport matches it with the one declaration of that queue, so two
+            // bindings of the same name with different intervals cannot both be validated.
+            if (!schedules.TryAdd(binding.EndpointName, intervals)
+                && !schedules[binding.EndpointName].SequenceEqual(intervals))
+            {
+                throw new BareWireConfigurationException(
+                    optionName: $"{binding.EndpointName}.DelayedRedelivery.Intervals",
+                    optionValue: null,
+                    expectedValue: "one delayed-redelivery schedule per receive endpoint name");
+            }
+
             (endpoints ??= []).Add(binding.EndpointName);
         }
 
-        return new TransportStartContext(endpoints ?? []);
+        // A context from the bus always carries a non-null schedule map: that is the signal the transport uses to
+        // validate the topology, so the empty case must not be null.
+        IReadOnlyDictionary<string, IReadOnlyList<TimeSpan>> scheduleView = schedules is null
+            ? ReadOnlyDictionary<string, IReadOnlyList<TimeSpan>>.Empty
+            : schedules;
+
+        return new TransportStartContext(endpoints ?? [], _topology, scheduleView);
     }
 
     /// <summary>

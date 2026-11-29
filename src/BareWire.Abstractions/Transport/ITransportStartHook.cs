@@ -1,3 +1,5 @@
+using BareWire.Abstractions.Topology;
+
 namespace BareWire.Abstractions.Transport;
 
 /// <summary>
@@ -26,7 +28,18 @@ internal interface ITransportStartHook
 /// <param name="DelayedRedeliveryEndpoints">
 /// Names of the receive endpoints that start and use delayed redelivery.
 /// </param>
-internal sealed record TransportStartContext(IReadOnlyList<string> DelayedRedeliveryEndpoints)
+/// <param name="Topology">
+/// The topology the bus deploys right after the hook returns; <see langword="null"/> when the bus deploys nothing.
+/// </param>
+/// <param name="DelayedRedeliverySchedules">
+/// The delayed-redelivery intervals of every endpoint in <paramref name="DelayedRedeliveryEndpoints"/>, keyed by
+/// endpoint name. <see langword="null"/> means the context does not come from the bus, and the transport skips the
+/// topology validation.
+/// </param>
+internal sealed record TransportStartContext(
+    IReadOnlyList<string> DelayedRedeliveryEndpoints,
+    TopologyDeclaration? Topology = null,
+    IReadOnlyDictionary<string, IReadOnlyList<TimeSpan>>? DelayedRedeliverySchedules = null)
 {
     /// <summary>Gets a value indicating whether a failure to prepare the transport must fail the bus start.</summary>
     public bool FailFastRequired => DelayedRedeliveryEndpoints.Count > 0;
