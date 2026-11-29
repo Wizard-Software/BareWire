@@ -42,6 +42,49 @@ BareWire emits the following metrics via OpenTelemetry:
 | `barewire.messages.consumed` | Counter of consumed messages |
 | `barewire.publish.intercepted` | Counter of outbound messages captured by an outbound message interceptor (for example the transactional outbox buffering a message published from a consumer). Captured messages are not counted in `barewire.messages.published` |
 | `barewire.message.duration` | Histogram of message processing duration |
+| `barewire.messages.redelivery_scheduled` | Counter of messages scheduled for delayed redelivery |
+| `barewire.messages.redelivery_exhausted` | Counter of messages whose delayed redelivery levels or deferrals were exhausted |
+| `barewire.messages.redelivery_failed` | Counter of failed attempts to schedule a delayed redelivery |
+| `barewire.messages.redelivery_deferred` | Counter of messages deferred to a later delayed redelivery because their inbox claim was still active |
+
+### Delayed redelivery
+
+An endpoint that uses `UseDelayedRedelivery` reports its outcomes on four counters. An endpoint without delayed
+redelivery never records them, and without a listener they allocate nothing.
+
+| Counter | Tags |
+|---|---|
+| `barewire.messages.redelivery_scheduled` | `endpoint`, `message_type`, `level`, `error_type` |
+| `barewire.messages.redelivery_exhausted` | `endpoint`, `message_type`, `error_type` |
+| `barewire.messages.redelivery_failed` | `endpoint`, `reason` |
+| `barewire.messages.redelivery_deferred` | `endpoint`, `reason` |
+
+- `endpoint` is the configured endpoint name and `level` is the one-based redelivery level (an integer, at most 20).
+- `error_type` is the type name of the exception that triggered the redelivery — never the exception message.
+- `message_type` is `unknown` when the consumer threw, which is the usual way a message reaches delayed redelivery.
+- `reason` is set only on `redelivery_failed` and `redelivery_deferred` and takes a value from a closed set.
+  `redelivery_failed`: `confirm_nack`, `returned`, `timeout`, `channel_closed`, `publish_error`,
+  `capacity_wait_cancelled`. `redelivery_deferred`: `inbox_claim_active`.
+- `redelivery_exhausted` has no `reason` tag: the cause is carried by `error_type`. When the deferral limit is
+  exhausted, `error_type` is `InboxClaimActiveException`.
+- Tags never contain message ids, headers or payload.
+
+The number of series of `barewire.messages.redelivery_scheduled` is driven by endpoint × level × `error_type`
+(because `message_type` is almost always `unknown` on this path, dropping it does not reduce the count). The
+OpenTelemetry SDK keeps at most 2000 series per metric by default; once the limit is reached, new series are folded
+into one series with the attribute `otel.metric.overflow=true`. If you approach the limit, drop a tag such as `level`
+with an OpenTelemetry View, or raise the `CardinalityLimit` of this instrument with a View.
+
+The settlement of a delayed redelivery runs inside a `delayed_redelivery` span (source `BareWire`, kind `Internal`)
+with these attributes:
+
+| Attribute | Set when |
+|---|---|
+| `messaging.destination` | always — the endpoint name |
+| `barewire.redelivery.level` | when a copy was published or its publication was attempted (`scheduled`, `deferred`, and `failed` after an attempt); absent for `exhausted` and when the stage itself failed |
+| `barewire.redelivery.outcome` | always — `scheduled`, `exhausted`, `failed` or `deferred` |
+| `barewire.redelivery.reason` | outcome `failed` or `deferred` — the same value as the `reason` tag |
+| `error.type` | outcome `scheduled` or `exhausted` — the type name of the error that triggered the redelivery |
 
 Feature packages add their own instruments on the same `BareWire` meter — for example
 `barewire.outbox.rows.retried` and `barewire.outbox.retry.oldest_due_age` (see [Outbox](outbox.md)) and

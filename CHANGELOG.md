@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Outbox: when an endpoint uses `UseDelayedRedelivery`, bus start now validates the delayed redelivery schedule against the inbox settings. Every level must be at least `InboxLockTimeout + max(5 s, 10 %)` (35 s with the defaults) and the schedule total must stay below `InboxRetention`; otherwise `StartAsync` fails with `BareWireConfigurationException`. A bus without such an endpoint is not affected. A shorter schedule requires lowering `InboxLockTimeout`
+- Observability: delayed redelivery metrics `barewire.messages.redelivery_scheduled`, `barewire.messages.redelivery_exhausted`, `barewire.messages.redelivery_failed` and `barewire.messages.redelivery_deferred`, plus `barewire.redelivery.outcome` / `barewire.redelivery.reason` / `error.type` attributes on the `delayed_redelivery` span
 
 ### Changed
 
