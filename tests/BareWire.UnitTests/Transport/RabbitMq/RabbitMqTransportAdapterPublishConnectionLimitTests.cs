@@ -191,9 +191,11 @@ public sealed class RabbitMqTransportAdapterPublishConnectionLimitTests
         // Act
         Func<Task> act = () => adapter.SendBatchAsync([CreateOutboundMessage()], cts.Token).WaitAsync(Guard);
 
-        // Assert — the 600 ms caller cancellation, not the 200 ms limit, ends the first open.
+        // Assert — the 600 ms caller cancellation, not the 200 ms limit, ends the first open. The bound sits well
+        // above the limit but below 600 ms: a cancellation timer can fire a few milliseconds before the stopwatch
+        // reaches its due time, so asserting the exact 600 ms made the test flaky.
         await act.Should().ThrowAsync<OperationCanceledException>();
-        stopwatch.Elapsed.Should().BeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(600));
+        stopwatch.Elapsed.Should().BeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(500));
     }
 
     [Fact]
