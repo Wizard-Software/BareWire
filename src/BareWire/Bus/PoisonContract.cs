@@ -184,7 +184,7 @@ internal sealed partial class PoisonContract
         string token = OrderingKeyDiagnostics.ToOpaqueToken(message.MessageId);
 
         // Branch 1: transport supports durable park AND DLX is configured.
-        if (_durablePark is not null && !string.IsNullOrEmpty(_deadLetterExchange))
+        if (_durablePark is not null && _deadLetterExchange is not null)
         {
             return await ParkDurablyAsync(message, token, cancellationToken).ConfigureAwait(false);
         }
@@ -195,7 +195,7 @@ internal sealed partial class PoisonContract
         // transport. Without it, the message is routed via x-dead-letter-exchange by the broker on
         // NACK, but this code does not wait for a publisher-confirm before releasing the lane.
         // Documented as option (b) from R8.3.
-        if (!string.IsNullOrEmpty(_deadLetterExchange))
+        if (_deadLetterExchange is not null)
         {
             await SettleAndForgetAsync(adapter, SettlementAction.Nack, message, settlementToken)
                 .ConfigureAwait(false);

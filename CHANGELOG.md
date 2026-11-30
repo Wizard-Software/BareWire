@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Middleware registered with `IBusConfigurator.AddMiddleware<T>()` (including the built-in partitioner middleware added by `AddPartitionerMiddleware`) never ran for received messages: it was only wired into a pipeline that the receive path does not use. It now runs for every message on every receive endpoint (sequential, ordered and delayed redelivery endpoints, also for redelivered copies). Order, outermost first: middleware added with `AddMiddleware<T>()` in registration order, then scoped `IMessageMiddleware` services from DI, then endpoint retry and dead-letter handling, then the consumers. It runs once per delivered message, not once per retry attempt. **Behavior change:** middleware that was registered but silently ignored before now takes effect; the registered instance is a singleton shared by all endpoints and must be thread-safe
+- An empty dead-letter exchange (`x-dead-letter-exchange` set to `""`, the RabbitMQ default exchange used together with `x-dead-letter-routing-key`) was treated as no dead-letter exchange: every Nack or Reject on such a queue logged a false "message lost" warning and recorded a drop, and the per-key poison path rejected the message as lost instead of parking it. `EndpointBinding.HasDeadLetterExchange` is now `true` whenever a dead-letter exchange is declared, including an empty name
 
 ## [3.1.0] - 2026-11-05
 

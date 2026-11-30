@@ -51,21 +51,25 @@ public sealed class EndpointBinding
     public TimeSpan RetryInterval { get; init; } = TimeSpan.Zero;
 
     /// <summary>
-    /// Gets a value indicating whether the underlying queue has a dead-letter exchange configured.
+    /// Gets a value indicating whether the underlying queue declares a dead-letter exchange.
     /// When <see langword="false"/> and a message is NACKed, the message will be permanently lost.
     /// This value is set by the transport based on declared topology and may not reflect
     /// broker-side configuration made outside the application.
     /// </summary>
     /// <remarks>
     /// Derived from <see cref="DeadLetterExchange"/>: <see langword="true"/> when
-    /// <see cref="DeadLetterExchange"/> is non-null and non-empty. Kept for backward compatibility.
+    /// <see cref="DeadLetterExchange"/> is not <see langword="null"/>. An empty name is the broker's default
+    /// exchange (used together with a dead-letter routing key) and counts as configured. Kept for backward
+    /// compatibility.
     /// </remarks>
-    public bool HasDeadLetterExchange => DeadLetterExchange is { Length: > 0 };
+    public bool HasDeadLetterExchange => DeadLetterExchange is not null;
 
     /// <summary>
     /// Gets the name of the dead-letter exchange configured on the underlying queue via the
     /// <c>x-dead-letter-exchange</c> queue argument, or <see langword="null"/> when no DLX is
-    /// configured. Used by the per-key poison contract (R8.12) to route parked messages durably.
+    /// declared. An empty string is the broker's default exchange: it is a valid, configured DLX that
+    /// routes by <see cref="DeadLetterRoutingKey"/> to the queue of that name. Used by the per-key
+    /// poison contract to route parked messages durably.
     /// </summary>
     public string? DeadLetterExchange { get; init; }
 
