@@ -91,10 +91,27 @@ Each interval gets one level queue named `{queue}.delayed-redelivery.{interval}`
 
 Every level queue is a durable quorum queue with a message TTL equal to its interval. Expired messages are dead-lettered through the default exchange back to the endpoint queue, with the `at-least-once` dead-letter strategy and `reject-publish` overflow. `MaxLength` and `MaxLengthBytes` optionally set `x-max-length` and `x-max-length-bytes` on every level queue. Level queues must not have consumers.
 
+### Native delivery-time strategy (experimental)
+
+`DeclareDelayedRedelivery(queue, d => d.Strategy(RabbitMqDelayedRedeliveryStrategy.NativeDeliveryTime).Intervals(...))` declares no level queues. The transport republishes the copy to the endpoint queue itself with the `x-opt-delivery-time` header (Unix time in milliseconds), and the broker holds it until that time. Requirements:
+
+- RabbitMQ 4.4 or later, and a quorum endpoint queue declared with the BareWire topology (`DeclareQueue(queue, durable: true, autoDelete: false, q => q.SetQueueType(QueueType.Quorum))`).
+- The strategy is marked `[Experimental("BWEXP0043")]`: using it without `#pragma warning disable BWEXP0043` or `<NoWarn>BWEXP0043</NoWarn>` is a compile error. The attribute stays until the strategy is covered by a test in CI.
+- Intervals are whole seconds: `DeclareDelayedRedelivery` enforces it, and the bus start checks that the intervals of `UseDelayedRedelivery` equal the declared ones.
+- `MaxLength` and `MaxLengthBytes` are rejected with this strategy, because there are no level queues to limit.
+
+Measured limit: on RabbitMQ 4.4.1 the broker confirmed, and did not deliver early within the observation window, delays up to 4 294 907 295 ms (60 seconds below the adapter's maximum delay; the last 60 seconds below that maximum were not measured). The broker does not document a maximum. The measurement covers single messages, not a large backlog of delayed copies, and does not prove that a copy is held for the full delay.
+
+Operational notes for the native strategy:
+
+- Clock synchronisation: `x-opt-delivery-time` is an absolute time taken from the application clock and compared with the broker clock. Keep the clocks of application hosts and broker nodes synchronised (NTP); a clock difference shifts the redelivery by the same amount.
+- Overflow: delayed copies count towards `x-max-length` / `x-max-length-bytes` of the endpoint queue, so use `x-overflow = reject-publish` on it (also in broker policies). The bus start rejects only endpoint queues declared by the BareWire topology, based on their arguments: a length limit without `x-overflow` (the broker default `drop-head` would silently drop the oldest messages, delayed copies included) or an explicit `drop-head`. Limits and overflow set by broker policies, and queues not declared by BareWire, are not checked.
+- A broker that ignores the header: if the broker does not honour `x-opt-delivery-time`, copies return at once, exhaust the levels early and end up in the dead-letter queue. The startup check never detects this. It checks only the broker version, read once at start from the node of the consume connection (a publish can reach another node, for example behind a load balancer or after a rolling upgrade or downgrade), and the queue type of queues declared by BareWire. Keep one version, 4.4 or later, across the cluster.
+
 Validation runs when you call `DeclareDelayedRedelivery`, before anything is declared, and throws `BareWireConfigurationException`:
 
-- 1 to 20 distinct intervals, each a positive number of whole seconds and at most 2^32 - 1 ms (the broker `x-message-ttl` limit).
-- A level queue name of at most 255 bytes of UTF-8. Names are validated strictly, so invalid Unicode such as a lone surrogate is rejected.
+- 1 to 20 distinct intervals, each a positive number of whole seconds and at most 2^32 - 1 ms (the broker `x-message-ttl` limit, which the adapter applies to both strategies).
+- A level queue name of at most 255 bytes of UTF-8 (TTL plus dead-letter cascade only). Names are validated strictly, so invalid Unicode such as a lone surrogate is rejected.
 - An endpoint queue name that does not contain `.delayed-redelivery.`.
 - A level queue name that is not already declared with `DeclareQueue`.
 
@@ -116,7 +133,9 @@ When at least one receive endpoint with consumers uses delayed redelivery, `Star
 - a starting endpoint has no `DeclareDelayedRedelivery` for its queue (`{endpoint}.DelayedRedelivery`);
 - the intervals of `UseDelayedRedelivery` differ from the declared ones (`{endpoint}.DelayedRedelivery.Intervals.Declaration`);
 - the declared endpoint queue has `x-overflow: drop-head`, or has `x-max-length` / `x-max-length-bytes` without `x-overflow` (the broker then defaults to `drop-head`) (`{endpoint}.x-overflow`), because a full queue would silently drop the oldest redelivered copy; set `x-overflow` to `reject-publish` or `reject-publish-dlx` on a length-limited endpoint queue;
-- a level queue that the bus does not deploy itself does not exist on the broker (`DeclareDelayedRedelivery.LevelQueues`, the value lists the missing queues).
+- a level queue that the bus does not deploy itself does not exist on the broker (`DeclareDelayedRedelivery.LevelQueues`, the value lists the missing queues);
+- with `NativeDeliveryTime`, the declared endpoint queue is not a quorum queue (`{endpoint}.x-queue-type`);
+- with `NativeDeliveryTime`, the broker version in the connection `ServerProperties` is lower than 4.4 (`RabbitMQ.ServerProperties.version`).
 
 With the standard registration the bus deploys the level queues itself, so nothing is checked on the broker. Only level queues missing from the topology the bus deploys (for example queues created by CI/CD or by an operator) are checked with a passive `queue.declare` on the consume connection, one throw-away channel per queue, one queue at a time. Each check is bounded by `DelayedRedeliveryConfirmTimeout`, so the checks add at most (starting endpoints with such level queues) x (up to 20 levels) x `DelayedRedeliveryConfirmTimeout` to the start. A broker failure during the checks fails `StartAsync` with `BareWireTransportException` (constant message, the original error is its `InnerException`, only exception type names are logged), and the connections opened by the attempt are closed, which can add up to about 11 seconds.
 
@@ -140,15 +159,15 @@ rmq.ReceiveEndpoint("orders", e =>
 
 How the transport redelivers a message:
 
-- It publishes a copy of the message to the level queue for the current interval, using the default exchange and a publisher confirm on a dedicated confirm channel per endpoint (on the publish connection). Only the TTL plus dead-letter cascade strategy is supported: the level queue expires the copy and dead-letters it back to the endpoint queue.
-- The copy carries the counters `BW-DelayedRedeliveryCount` and `BW-DelayedRedeliveryDeferrals`. Broker-managed headers (`x-death`, `x-first-death-*`, `x-last-death-*`, `x-delivery-count`, `x-opt-delivery-time`, `x-received-from`, `CC` and `BCC`) are stripped from the copy.
+- With the TTL plus dead-letter cascade strategy (default) it publishes a copy of the message to the level queue for the current interval: the level queue expires the copy and dead-letters it back to the endpoint queue. With the experimental `NativeDeliveryTime` strategy it publishes the copy to the endpoint queue with `x-opt-delivery-time` set to now plus the delay (see Native delivery-time strategy above). Both use the default exchange and a publisher confirm on a dedicated confirm channel per endpoint (on the publish connection).
+- The copy carries the counters `BW-DelayedRedeliveryCount` and `BW-DelayedRedeliveryDeferrals`. Broker-managed headers (`x-death`, `x-first-death-*`, `x-last-death-*`, `x-delivery-count`, `x-opt-delivery-time`, `x-received-from`, `CC` and `BCC`) are stripped from the copy; with `NativeDeliveryTime` the transport then writes its own `x-opt-delivery-time`, which also overrides any header mapping.
 - The wait for the confirm is bounded by `DelayedRedeliveryConfirmTimeout` (5 seconds by default). The same bound also covers acquiring the confirm channel.
-- Outcome of the attempt: a confirm acknowledges the original delivery; a broker nack or a returned message (`basic.return`, for example when no level queue matches the delay) dead-letters the original; a timeout or a closed channel requeues the original after the backoff, so the message is never lost.
+- Outcome of the attempt: a confirm acknowledges the original delivery; a broker nack or a returned message (`basic.return`, for example when no level queue matches the delay with the TTL plus dead-letter cascade) dead-letters the original; a timeout or a closed channel requeues the original after the backoff, so the message is never lost.
 - After 3 consecutive confirm timeouts the confirm channel of that endpoint is closed and recreated.
-- A message is dead-lettered without being published when the delay is not a whole number of seconds, the level queue name is longer than 255 bytes of UTF-8, or an AMQP short string property of the copy is longer than 255 UTF-8 bytes.
+- A message is dead-lettered without being published when, with the TTL plus dead-letter cascade only, the delay is not a whole number of seconds or the level queue name is longer than 255 bytes of UTF-8, or (both strategies) an AMQP short string property of the copy is longer than 255 UTF-8 bytes.
 - A message is also dead-lettered without being published when the headers of the copy would not fit one AMQP frame (`frame_max`, 128 KiB by default, or the value the publish connection negotiated). A header that fitted the original can grow in the copy, for example when invalid UTF-8 bytes in a value become the three-byte replacement character.
 - There is no limiter for outstanding confirms; the number of unconfirmed publishes on a channel is bounded by the endpoint `ConcurrentMessageLimit`.
-- The longest supported delay is 4 294 967 295 ms (about 49.7 days), the broker `x-message-ttl` limit.
+- The longest supported delay is 4 294 967 295 ms (about 49.7 days), the broker `x-message-ttl` limit of the TTL plus dead-letter cascade; the adapter applies the same maximum to `NativeDeliveryTime`, for which the measured limit is given above.
 - Inbox deduplication across redelivery cycles needs a producer-assigned `MessageId`; a message without one is a new message on each cycle from the Inbox point of view.
 
 ## Documentation

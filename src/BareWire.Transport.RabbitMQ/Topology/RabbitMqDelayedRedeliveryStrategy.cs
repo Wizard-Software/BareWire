@@ -13,8 +13,9 @@ public enum RabbitMqDelayedRedeliveryStrategy
     TtlDeadLetterCascade = 0,
 
     /// <summary>
-    /// Uses <c>x-opt-delivery-time</c> on the source quorum queue (RabbitMQ 4.4+). No level queues are declared.
-    /// The maximum delay is not documented by the broker.
+    /// Republishes the copy to the source quorum queue with <c>x-opt-delivery-time</c> set to the current time plus
+    /// the delay (RabbitMQ 4.4+). No level queues are declared. The maximum delay is not documented by the broker;
+    /// see the package README for the measured value.
     /// </summary>
     [Experimental(ExperimentalDiagnostics.DelayedRedeliveryNativeDeliveryTime, UrlFormat = ExperimentalDiagnostics.UrlFormat)]
     NativeDeliveryTime = 1,

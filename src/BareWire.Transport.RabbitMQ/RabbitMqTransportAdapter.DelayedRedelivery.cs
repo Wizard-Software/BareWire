@@ -69,17 +69,28 @@ internal sealed partial class RabbitMqTransportAdapter
             ?? throw new InvalidOperationException(
                 "The consumer of the message to redeliver is not registered with the RabbitMQ adapter.");
 
-        // A level queue exists only for whole seconds, and its name must fit the broker limit. Both are final
-        // answers: a requeue would repeat them for ever, so the message is dead-lettered.
-        if (delay.Ticks % TimeSpan.TicksPerSecond != 0)
+        // The native strategy republishes to the endpoint queue itself, so there is no level queue: neither the
+        // whole-second rule nor the level queue name limit applies to it.
+        bool native = UsesNativeDeliveryTime(endpointQueue);
+        string routingKey;
+        if (native)
         {
-            throw Reject(message, endpointQueue, level, "delay_not_whole_seconds");
+            routingKey = endpointQueue;
         }
-
-        string levelQueue = DelayedRedeliveryQueueName.Format(endpointQueue, delay);
-        if (Encoding.UTF8.GetByteCount(levelQueue) > DelayedRedeliveryQueueName.MaxQueueNameBytes)
+        else
         {
-            throw Reject(message, endpointQueue, level, "queue_name_too_long");
+            // A level queue exists only for whole seconds, and its name must fit the broker limit. Both are final
+            // answers: a requeue would repeat them for ever, so the message is dead-lettered.
+            if (delay.Ticks % TimeSpan.TicksPerSecond != 0)
+            {
+                throw Reject(message, endpointQueue, level, "delay_not_whole_seconds");
+            }
+
+            routingKey = DelayedRedeliveryQueueName.Format(endpointQueue, delay);
+            if (Encoding.UTF8.GetByteCount(routingKey) > DelayedRedeliveryQueueName.MaxQueueNameBytes)
+            {
+                throw Reject(message, endpointQueue, level, "queue_name_too_long");
+            }
         }
 
         (Dictionary<string, string> copyHeaders, int deferrals) =
@@ -87,6 +98,14 @@ internal sealed partial class RabbitMqTransportAdapter
         (BasicProperties props, Dictionary<string, object?> amqpHeaders) =
             _headerMapper.MapOutboundForDelayedRedelivery(copyHeaders, level, deferrals);
         props.Headers = amqpHeaders;
+
+        if (native)
+        {
+            // Assigned through the indexer, never TryAdd, and after the header mapping: the computed time must win
+            // over any value a mapping could bring. Before the size checks so they count this header.
+            amqpHeaders[NativeDeliveryTime.HeaderName] =
+                NativeDeliveryTime.ComputeDueUnixMilliseconds(_timeProvider.GetUtcNow(), delay);
+        }
 
         // The client throws for a short string above 255 bytes, which would read as an ambiguous failure, replace a
         // healthy channel and requeue for ever. Checked before a channel is touched.
@@ -113,7 +132,7 @@ internal sealed partial class RabbitMqTransportAdapter
 
             ReadOnlyMemory<byte> body = FlattenBodyPooled(message.Body, ref rented);
 
-            await PublishDelayedCopyAsync(message, endpointQueue, levelQueue, level, props, body, timeout, cancellationToken)
+            await PublishDelayedCopyAsync(message, endpointQueue, routingKey, level, props, body, timeout, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
@@ -130,10 +149,30 @@ internal sealed partial class RabbitMqTransportAdapter
         }
     }
 
+    // Linear scan by index: one declaration per endpoint with delayed redelivery. A for loop over the list avoids the
+    // boxed enumerator a foreach over IReadOnlyList<T> would allocate on every redelivery.
+    // No declaration (an adapter used outside the bus) keeps the cascade behaviour.
+    private bool UsesNativeDeliveryTime(string endpointQueue)
+    {
+        IReadOnlyList<DelayedRedeliveryDeclaration> declarations = _options.DelayedRedeliveryDeclarations;
+        for (int i = 0; i < declarations.Count; i++)
+        {
+            DelayedRedeliveryDeclaration declaration = declarations[i];
+            if (string.Equals(declaration.EndpointQueue, endpointQueue, StringComparison.Ordinal))
+            {
+#pragma warning disable BWEXP0043 // the transport itself implements the experimental strategy
+                return declaration.Strategy == RabbitMqDelayedRedeliveryStrategy.NativeDeliveryTime;
+#pragma warning restore BWEXP0043
+            }
+        }
+
+        return false;
+    }
+
     private async Task PublishDelayedCopyAsync(
         InboundMessage message,
         string endpointQueue,
-        string levelQueue,
+        string routingKey,
         int level,
         BasicProperties props,
         ReadOnlyMemory<byte> body,
@@ -168,7 +207,7 @@ internal sealed partial class RabbitMqTransportAdapter
         ConfirmedPublishOutcome outcome = await ConfirmedPublisher.PublishAsync(
                 lease.Channel,
                 exchange: string.Empty,
-                routingKey: levelQueue,
+                routingKey: routingKey,
                 props,
                 body,
                 confirmTimeoutToken: timeout.Token,
