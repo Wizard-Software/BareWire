@@ -57,12 +57,17 @@ public sealed class EndpointBinding
     /// broker-side configuration made outside the application.
     /// </summary>
     /// <remarks>
-    /// Derived from <see cref="DeadLetterExchange"/>: <see langword="true"/> when
-    /// <see cref="DeadLetterExchange"/> is not <see langword="null"/>. An empty name is the broker's default
-    /// exchange (used together with a dead-letter routing key) and counts as configured. Kept for backward
-    /// compatibility.
+    /// Derived from <see cref="DeadLetterExchange"/>: <see langword="true"/> when it is a non-empty name, or
+    /// when it is empty (the broker's default exchange) and <see cref="DeadLetterRoutingKey"/> names a queue
+    /// other than <see cref="EndpointName"/>. An empty name without a routing key, or with the endpoint's own
+    /// queue name, would dead-letter the message back into the source queue, so it does not count as
+    /// configured. Kept for backward compatibility.
     /// </remarks>
-    public bool HasDeadLetterExchange => DeadLetterExchange is not null;
+    public bool HasDeadLetterExchange =>
+        DeadLetterExchange is { Length: > 0 }
+        || (DeadLetterExchange is not null
+            && DeadLetterRoutingKey is { Length: > 0 } routingKey
+            && !string.Equals(routingKey, EndpointName, StringComparison.Ordinal));
 
     /// <summary>
     /// Gets the name of the dead-letter exchange configured on the underlying queue via the

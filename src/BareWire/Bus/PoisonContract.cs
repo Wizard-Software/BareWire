@@ -47,6 +47,7 @@ internal sealed partial class PoisonContract
     private readonly int _maxDeliveryAttempts;
     private readonly IDurableParkSettlement? _durablePark;
     private readonly string? _deadLetterExchange;
+    private readonly bool _hasDeadLetterExchange;
     private readonly string _deadLetterRoutingKey; // never null: falls back to endpointName
     private readonly string _endpointName;
     private readonly int _parkRetryCount;      // >= 1
@@ -66,6 +67,7 @@ internal sealed partial class PoisonContract
         _maxDeliveryAttempts = binding.Ordering?.MaxDeliveryAttempts ?? 0;
         _durablePark = adapter as IDurableParkSettlement;
         _deadLetterExchange = binding.DeadLetterExchange;
+        _hasDeadLetterExchange = binding.HasDeadLetterExchange;
         // Routing key: use the configured DLX routing key if set; otherwise fall back to the
         // queue name (matches RabbitMQ DLX default semantics: original routing key preserved).
         _deadLetterRoutingKey = binding.DeadLetterRoutingKey ?? binding.EndpointName;
@@ -184,7 +186,7 @@ internal sealed partial class PoisonContract
         string token = OrderingKeyDiagnostics.ToOpaqueToken(message.MessageId);
 
         // Branch 1: transport supports durable park AND DLX is configured.
-        if (_durablePark is not null && _deadLetterExchange is not null)
+        if (_durablePark is not null && _hasDeadLetterExchange)
         {
             return await ParkDurablyAsync(message, token, cancellationToken).ConfigureAwait(false);
         }
@@ -195,7 +197,7 @@ internal sealed partial class PoisonContract
         // transport. Without it, the message is routed via x-dead-letter-exchange by the broker on
         // NACK, but this code does not wait for a publisher-confirm before releasing the lane.
         // Documented as option (b) from R8.3.
-        if (_deadLetterExchange is not null)
+        if (_hasDeadLetterExchange)
         {
             await SettleAndForgetAsync(adapter, SettlementAction.Nack, message, settlementToken)
                 .ConfigureAwait(false);

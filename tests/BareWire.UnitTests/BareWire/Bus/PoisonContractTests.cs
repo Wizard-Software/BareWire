@@ -223,6 +223,51 @@ public sealed class PoisonContractTests
             "no-DLX Reject must release lane — ADR-026 §7 no-block-forever");
     }
 
+    // ── Empty DLX routing back to the source queue → treated as no DLX, never parked ─────
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(EndpointName)]
+    public async Task EmptyDlxRoutingBackToSourceQueue_DoesNotPark_Rejects(string? routingKey)
+    {
+        // An empty x-dead-letter-exchange without a routing key (or with the endpoint's own queue
+        // name) would publish the parked head back into the source queue. It must take the no-DLX
+        // branch: Reject + release, and never call the durable park.
+        const int maxAttempts = 1;
+
+        var durablePark = Substitute.For<IDurableParkSettlement>();
+        var throwingIds = new HashSet<string>(StringComparer.Ordinal) { PoisonMessageId };
+        var adapter = new DurableParkAdapter(
+            durablePark,
+            [
+                (PoisonMessageId, "key-a"),
+                (OtherMessageId, "key-a"),
+            ]);
+
+        EndpointBinding template = BuildBinding(maxAttempts, dlxName: string.Empty, withDurablePark: true);
+        var binding = new EndpointBinding
+        {
+            EndpointName = template.EndpointName,
+            PrefetchCount = template.PrefetchCount,
+            ConcurrentMessageLimit = template.ConcurrentMessageLimit,
+            Ordering = template.Ordering,
+            RawConsumers = template.RawConsumers,
+            DeadLetterExchange = string.Empty,
+            DeadLetterRoutingKey = routingKey,
+            RetryCount = template.RetryCount,
+            RetryInterval = template.RetryInterval,
+        };
+
+        var recorder = new SettlementRecorder(throwingIds);
+        await RunAsync(binding, adapter, recorder, waitForIds: [PoisonMessageId, OtherMessageId]);
+
+        await durablePark.DidNotReceive().ParkHeadDurablyAsync(
+            Arg.Any<InboundMessage>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        recorder.SettlementActions.Should().Contain(SettlementAction.Reject,
+            "an empty DLX that routes back to the source queue is not a dead-letter target");
+        recorder.ProcessedMessageIds.Should().Contain(OtherMessageId);
+    }
+
     // ── Lane isolation: poison on one lane does NOT block another lane ────────────────────
 
     [Fact]

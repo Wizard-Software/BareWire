@@ -8,17 +8,40 @@ using Microsoft.Extensions.DependencyInjection;
 namespace BareWire.UnitTests.Transport.RabbitMq;
 
 /// <summary>
-/// An empty <c>x-dead-letter-exchange</c> is the broker's default exchange (used with a dead-letter routing key)
-/// and must count as a configured dead-letter exchange.
+/// An empty <c>x-dead-letter-exchange</c> is the broker's default exchange: it counts as a configured
+/// dead-letter exchange only when a dead-letter routing key routes it to a queue other than the source queue.
 /// </summary>
 public sealed class RabbitMqEmptyDeadLetterExchangeBindingTests
 {
     [Fact]
-    public void HasDeadLetterExchange_EmptyName_IsTrue()
+    public void HasDeadLetterExchange_EmptyNameWithRoutingKeyToOtherQueue_IsTrue()
     {
-        var binding = new EndpointBinding { EndpointName = "orders", DeadLetterExchange = string.Empty };
+        var binding = new EndpointBinding
+        {
+            EndpointName = "orders",
+            DeadLetterExchange = string.Empty,
+            DeadLetterRoutingKey = "orders.parked",
+        };
 
         binding.HasDeadLetterExchange.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("orders")]
+    public void HasDeadLetterExchange_EmptyNameRoutingBackToSourceQueue_IsFalse(string? routingKey)
+    {
+        // Without a routing key (or with the endpoint's own queue name) the default exchange would
+        // dead-letter the message back into the source queue, which is not a dead-letter target.
+        var binding = new EndpointBinding
+        {
+            EndpointName = "orders",
+            DeadLetterExchange = string.Empty,
+            DeadLetterRoutingKey = routingKey,
+        };
+
+        binding.HasDeadLetterExchange.Should().BeFalse();
     }
 
     [Fact]
