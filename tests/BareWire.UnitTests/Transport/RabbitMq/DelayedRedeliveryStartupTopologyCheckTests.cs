@@ -145,6 +145,33 @@ public sealed class DelayedRedeliveryStartupTopologyCheckTests
         ex.OptionValue.Should().Be("drop-head");
     }
 
+    [Theory]
+    [InlineData("x-max-length", 1000L)]
+    [InlineData("x-max-length-bytes", 1048576L)]
+    public void Evaluate_WhenSourceQueueLengthLimitWithoutOverflow_Throws(string limitKey, long limit)
+    {
+        Setup setup = CascadeWithSourceQueue(Arguments((limitKey, limit)));
+
+        Action act = () => Evaluate(setup, "orders");
+
+        BareWireConfigurationException ex = act.Should().Throw<BareWireConfigurationException>().Which;
+        ex.OptionName.Should().Be("orders.x-overflow");
+        ex.OptionValue.Should().BeNull();
+        ex.Message.Should().Contain("drop-head");
+    }
+
+    [Theory]
+    [InlineData("reject-publish")]
+    [InlineData("reject-publish-dlx")]
+    public void Evaluate_WhenSourceQueueLengthLimitWithExplicitOverflow_DoesNotThrow(string overflow)
+    {
+        Setup setup = CascadeWithSourceQueue(Arguments(("x-max-length", 1000L), ("x-overflow", overflow)));
+
+        Action act = () => Evaluate(setup, "orders");
+
+        act.Should().NotThrow();
+    }
+
     [Fact]
     public void Evaluate_WhenSourceQueueRejectPublish_DoesNotThrow()
     {

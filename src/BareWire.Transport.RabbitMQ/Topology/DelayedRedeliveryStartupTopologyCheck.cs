@@ -50,6 +50,8 @@ internal static class DelayedRedeliveryStartupTopologyCheck
 
     private const string QueueTypeKey = "x-queue-type";
     private const string OverflowKey = "x-overflow";
+    private const string MaxLengthKey = "x-max-length";
+    private const string MaxLengthBytesKey = "x-max-length-bytes";
     private const string DeadLetterExchangeKey = "x-dead-letter-exchange";
 
     private enum SourceQueueType
@@ -181,6 +183,18 @@ internal static class DelayedRedeliveryStartupTopologyCheck
             throw new BareWireConfigurationException(
                 $"{endpoint}.x-overflow", "drop-head",
                 "an endpoint queue overflow other than drop-head (a full queue would silently drop the oldest redelivered copy)");
+        }
+
+        // E3 (implicit): a length limit without x-overflow gets the broker default, which is drop-head.
+        if (overflow is null
+            && source.Arguments is not null
+            && (source.Arguments.ContainsKey(MaxLengthKey) || source.Arguments.ContainsKey(MaxLengthBytesKey)))
+        {
+            throw new BareWireConfigurationException(
+                $"{endpoint}.x-overflow", null,
+                "an explicit endpoint queue overflow other than drop-head when x-max-length or x-max-length-bytes is "
+                + "set (without x-overflow the broker defaults to drop-head and a full queue would silently drop the "
+                + "oldest redelivered copy); use reject-publish or reject-publish-dlx");
         }
 
         SourceQueueType type = Classify(source, out string typeDescription);
