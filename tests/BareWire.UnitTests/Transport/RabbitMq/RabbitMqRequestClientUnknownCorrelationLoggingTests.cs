@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using AwesomeAssertions;
 using BareWire.Abstractions;
@@ -56,19 +57,23 @@ public sealed class RabbitMqRequestClientUnknownCorrelationLoggingTests
     /// Captures all <see cref="long"/> measurements emitted on the "BareWire" meter so tests can
     /// assert both the value and the (expected empty) tag set.
     /// </summary>
+    // Listens only to the test's own Meter instance: other tests running in parallel emit on their own meters named
+    // "BareWire", and the listener callback runs on their threads. Filtering by reference keeps those measurements
+    // out, and the concurrent queue makes reads safe while a late callback is still writing.
     private sealed class MetricCapture : IDisposable
     {
         private readonly MeterListener _listener;
 
-        public List<(string InstrumentName, long Value, KeyValuePair<string, object?>[] Tags)> Measurements { get; } = [];
+        public ConcurrentQueue<(string InstrumentName, long Value, KeyValuePair<string, object?>[] Tags)> Measurements
+        { get; } = new();
 
-        public MetricCapture()
+        public MetricCapture(Meter meter)
         {
             _listener = new MeterListener
             {
                 InstrumentPublished = (instrument, listener) =>
                 {
-                    if (instrument.Meter.Name == "BareWire")
+                    if (ReferenceEquals(instrument.Meter, meter))
                     {
                         listener.EnableMeasurementEvents(instrument);
                     }
@@ -76,7 +81,7 @@ public sealed class RabbitMqRequestClientUnknownCorrelationLoggingTests
             };
 
             _listener.SetMeasurementEventCallback<long>((instrument, measurement, tags, _) =>
-                Measurements.Add((instrument.Name, measurement, tags.ToArray())));
+                Measurements.Enqueue((instrument.Name, measurement, tags.ToArray())));
 
             _listener.Start();
         }
@@ -155,8 +160,8 @@ public sealed class RabbitMqRequestClientUnknownCorrelationLoggingTests
     public void UnknownCorrelationMetric_HasNoCorrelationOrExchangeDimension()
     {
         // Arrange
-        using var capture = new MetricCapture();
         using var meter = new Meter("BareWire");
+        using var capture = new MetricCapture(meter);
         var client = CreateClient(deserializerResolver: BuildMtUnknownCorrelationResolver(), meter: meter);
 
         // Act — drive one unknown-correlation discard on the MT path.
@@ -202,8 +207,8 @@ public sealed class RabbitMqRequestClientUnknownCorrelationLoggingTests
     {
         // Arrange — empty _pending; a Guid-shaped AMQP CorrelationId with no MT content-type
         // is the canonical raw competing-responders late/duplicate response (ADR-027 D8(a)).
-        using var capture = new MetricCapture();
         using var meter = new Meter("BareWire");
+        using var capture = new MetricCapture(meter);
         var client = CreateClient(meter: meter);
 
         // Act
@@ -225,8 +230,8 @@ public sealed class RabbitMqRequestClientUnknownCorrelationLoggingTests
     {
         // Arrange — a response with neither a Guid-shaped AMQP CorrelationId nor an MT envelope is
         // not a correlated-but-late response; it must NOT inflate the late-drop counter.
-        using var capture = new MetricCapture();
         using var meter = new Meter("BareWire");
+        using var capture = new MetricCapture(meter);
         var client = CreateClient(meter: meter);
 
         // Act
