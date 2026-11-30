@@ -40,7 +40,8 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
     /// <inheritdoc />
     /// <exception cref="BareWireConfigurationException">
     /// <paramref name="headerName"/> is a header only the transport may write (the delayed redelivery counters,
-    /// <c>BW-Redelivered</c> or <c>BW-RedeliveryCount</c>).
+    /// <c>BW-Redelivered</c> or <c>BW-RedeliveryCount</c>) or a header the broker interprets
+    /// (<c>x-opt-delivery-time</c>, <c>CC</c> or <c>BCC</c>).
     /// </exception>
     public void MapCorrelationId(string headerName)
     {
@@ -52,7 +53,8 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
     /// <inheritdoc />
     /// <exception cref="BareWireConfigurationException">
     /// <paramref name="headerName"/> is a header only the transport may write (the delayed redelivery counters,
-    /// <c>BW-Redelivered</c> or <c>BW-RedeliveryCount</c>).
+    /// <c>BW-Redelivered</c> or <c>BW-RedeliveryCount</c>) or a header the broker interprets
+    /// (<c>x-opt-delivery-time</c>, <c>CC</c> or <c>BCC</c>).
     /// </exception>
     public void MapMessageType(string headerName)
     {
@@ -64,7 +66,8 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
     /// <inheritdoc />
     /// <exception cref="BareWireConfigurationException">
     /// Either name is a header only the transport may write (the delayed redelivery counters,
-    /// <c>BW-Redelivered</c> or <c>BW-RedeliveryCount</c>); the comparison ignores letter case.
+    /// <c>BW-Redelivered</c> or <c>BW-RedeliveryCount</c>) or a header the broker interprets
+    /// (<c>x-opt-delivery-time</c>, <c>CC</c> or <c>BCC</c>); the comparison ignores letter case.
     /// </exception>
     public void MapHeader(string bareWireHeader, string transportHeader)
     {
@@ -88,6 +91,15 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
     // delivery is a redelivery, so a mapping onto it would let a producer forge the redelivered marker.
     private const string InMemoryRedeliveryCountHeaderName = "BW-RedeliveryCount";
 
+    // Broker-interpreted AMQP headers: x-opt-delivery-time delays the message and CC/BCC add routing keys. A mapping
+    // onto one would restore a producer-set wire value under the BareWire name and write it back on the delayed
+    // redelivery copy, delaying it differently from the cascade level or routing it to extra queues. The name
+    // comparison ignores letter case like the rest of the guard (the copy strips them case-insensitively too),
+    // although AMQP header names are case-sensitive: the stricter rule is the safe one.
+    private const string BrokerDeliveryTimeHeaderName = "x-opt-delivery-time";
+    private const string BrokerCarbonCopyHeaderName = "CC";
+    private const string BrokerBlindCarbonCopyHeaderName = "BCC";
+
     // Headers written only by the transport: the delayed redelivery counters (on republish), the redelivered
     // flag (stamped by the consumer) and the in-memory redelivery count. A mapping naming one of them would let a
     // publisher-controlled wire header be mapped onto it, or let the outbound path write it.
@@ -95,7 +107,10 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
         name.Equals(DelayedRedeliveryHeaders.Count, StringComparison.OrdinalIgnoreCase) ||
         name.Equals(DelayedRedeliveryHeaders.Deferrals, StringComparison.OrdinalIgnoreCase) ||
         name.Equals(RabbitMqHeaderMapper.RedeliveredHeaderName, StringComparison.OrdinalIgnoreCase) ||
-        name.Equals(InMemoryRedeliveryCountHeaderName, StringComparison.OrdinalIgnoreCase);
+        name.Equals(InMemoryRedeliveryCountHeaderName, StringComparison.OrdinalIgnoreCase) ||
+        name.Equals(BrokerDeliveryTimeHeaderName, StringComparison.OrdinalIgnoreCase) ||
+        name.Equals(BrokerCarbonCopyHeaderName, StringComparison.OrdinalIgnoreCase) ||
+        name.Equals(BrokerBlindCarbonCopyHeaderName, StringComparison.OrdinalIgnoreCase);
 
     private static void ThrowIfTransportOwned(string name, string configuredValue)
     {
@@ -110,6 +125,7 @@ internal sealed class RabbitMqHeaderMappingConfigurator : IHeaderMappingConfigur
         throw new BareWireConfigurationException(
             "HeaderMapping",
             configuredValue,
-            "a header other than BW-DelayedRedeliveryCount, BW-DelayedRedeliveryDeferrals and BW-Redelivered; " +
-            "these headers are written only by the transport");
+            "a header other than BW-DelayedRedeliveryCount, BW-DelayedRedeliveryDeferrals, BW-Redelivered, " +
+            "x-opt-delivery-time, CC and BCC; the first three are written only by the transport and the last " +
+            "three are interpreted by the broker");
 }
