@@ -4,7 +4,10 @@ using BareWire.Abstractions;
 using BareWire.Abstractions.Transport;
 using BareWire.Transport.RabbitMQ;
 using BareWire.Transport.RabbitMQ.Internal;
+using System.Collections.Concurrent;
+using System.Reflection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using NSubstitute;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
@@ -53,11 +56,11 @@ public sealed class RabbitMqTransportAdapterPublishBlockTests
     }
 
     // Opens the publish connection with a first, unblocked batch, so the adapter has subscribed to its events.
-    private static async Task<Harness> CreateConnectedHarnessAsync()
+    private static async Task<Harness> CreateConnectedHarnessAsync(TimeProvider? timeProvider = null)
     {
         var logger = new CapturingLogger();
         var options = new RabbitMqTransportOptions { ConnectionString = "amqp://guest:guest@rabbit.example:5672/" };
-        var adapter = new RabbitMqTransportAdapter(options, logger);
+        var adapter = new RabbitMqTransportAdapter(options, logger, timeProvider: timeProvider);
 
         IChannel channel = Substitute.For<IChannel>();
         channel.IsOpen.Returns(true);
@@ -208,6 +211,80 @@ public sealed class RabbitMqTransportAdapterPublishBlockTests
 
         // Assert
         await send.Should().ThrowAsync<AlreadyClosedException>();
+    }
+
+    [Fact]
+    public async Task SendBatchAsync_WhenChannelOpenFailsPersistentlyAfterUnblock_PropagatesFailureWithoutRetrying()
+    {
+        // Arrange: the connection went through a block earlier, but it is unblocked when the step runs.
+        await using Harness h = await CreateConnectedHarnessAsync();
+        h.RaiseBlocked("low on memory");
+        h.RaiseUnblocked();
+        int channelsBefore = h.ChannelsOpened;
+        h.Publish.CreateChannelAsync(Arg.Any<CreateChannelOptions?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromException<IChannel>(new TaskCanceledException()));
+
+        // Act
+        Func<Task> send = () => h.Adapter.SendBatchAsync([CreateMessage("rk")]).WaitAsync(Guard);
+
+        // Assert: without a block transition during the step the failure is the bus's to count, not ours to retry.
+        await send.Should().ThrowAsync<TaskCanceledException>();
+        h.ChannelsOpened.Should().Be(channelsBefore + 1);
+    }
+
+    [Fact]
+    public async Task SendBatchAsync_WhenAbandonedChannelCloseHangs_BoundsTheBackgroundClose()
+    {
+        // Arrange: the blocked broker never answers the close handshake of the channel the batch abandons.
+        var time = new FakeTimeProvider();
+        await using Harness h = await CreateConnectedHarnessAsync(time);
+        var pendingConfirm = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int call = 0;
+        h.Channel.BasicPublishAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<BasicProperties>(),
+                Arg.Any<ReadOnlyMemory<byte>>(), Arg.Any<CancellationToken>())
+            .Returns(_ => Interlocked.Increment(ref call) == 1
+                ? new ValueTask(pendingConfirm.Task)
+                : ValueTask.CompletedTask);
+        // Only the abandoned (first) channel's close hangs; the resumed batch gets a second channel whose close
+        // completes normally. Separate channels keep the test independent of which close runs first.
+        h.Channel.CloseAsync(Arg.Any<CancellationToken>()).Returns(new TaskCompletionSource().Task);
+        IChannel resumed = Substitute.For<IChannel>();
+        resumed.IsOpen.Returns(true);
+        resumed.CloseAsync(Arg.Any<CancellationToken>()).Returns(Task.CompletedTask);
+        resumed.DisposeAsync().Returns(_ => ValueTask.CompletedTask);
+        resumed.BasicPublishAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<BasicProperties>(),
+                Arg.Any<ReadOnlyMemory<byte>>(), Arg.Any<CancellationToken>())
+            .Returns(_ => ValueTask.CompletedTask);
+        h.Publish.CreateChannelAsync(Arg.Any<CreateChannelOptions?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(h.Channel), Task.FromResult(resumed));
+        Task<IReadOnlyList<SendResult>> send = h.Adapter.SendBatchAsync([CreateMessage("rk")]);
+        h.RaiseBlocked("low on memory");
+        pendingConfirm.SetException(new TaskCanceledException());
+        await WaitUntilAsync(() => PendingCloseCount(h.Adapter) == 1);
+
+        // Act
+        h.RaiseUnblocked();
+        await send.WaitAsync(Guard);
+        time.Advance(TimeSpan.FromSeconds(30));
+
+        // Assert
+        await WaitUntilAsync(() => PendingCloseCount(h.Adapter) == 0);
+    }
+
+    private static int PendingCloseCount(RabbitMqTransportAdapter adapter) =>
+        ((ConcurrentDictionary<Task, byte>)typeof(RabbitMqTransportAdapter)
+            .GetField("_pendingConnectionCloses", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetValue(adapter)!).Count;
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var cts = new CancellationTokenSource(Guard);
+        while (!condition())
+        {
+            await Task.Delay(10, cts.Token);
+        }
     }
 
     [Fact]

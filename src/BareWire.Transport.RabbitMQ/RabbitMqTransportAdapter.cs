@@ -349,12 +349,16 @@ internal sealed partial class RabbitMqTransportAdapter
         }
     }
 
-    // Never throws: closes a publish channel abandoned because of a broker block.
+    // Never throws: closes a publish channel abandoned because of a broker block. The broker does not read the
+    // connection, so the close is bounded by ShutdownStepTimeout (and the adapter's dispose), as is the dispose;
+    // an abandoned close keeps running in the client and its outcome is observed and dropped.
     private async Task CloseInterruptedPublishChannelAsync(IChannel channel)
     {
         try
         {
-            await channel.CloseAsync(_disposeToken).ConfigureAwait(false);
+            using var budget = new CancellationTokenSource(ShutdownStepTimeout, _timeProvider);
+            using var closeToken = CancellationTokenSource.CreateLinkedTokenSource(budget.Token, _disposeToken);
+            await WaitBoundedAsync(channel.CloseAsync(closeToken.Token), closeToken.Token).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -363,7 +367,7 @@ internal sealed partial class RabbitMqTransportAdapter
 
         try
         {
-            await channel.DisposeAsync().ConfigureAwait(false);
+            await DisposeBoundedAsync(channel.DisposeAsync()).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

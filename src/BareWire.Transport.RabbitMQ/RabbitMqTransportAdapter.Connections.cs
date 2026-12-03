@@ -130,6 +130,9 @@ internal sealed partial class RabbitMqTransportAdapter
     // True when a failure of the publish step belongs to a block: the connection is blocked now or went through a
     // block while the step ran (the client then fails the open channel request or the confirm wait of a connection
     // whose socket the broker stopped reading). Such a failure is retried inside SendBatchAsync after the unblock.
+    // Invariant: the retry needs a block transition. While the connection is unblocked it holds only when the block
+    // count differs from the value read before the step, and each pass of the SendBatchAsync loop re-reads that
+    // value, so a persistent failure on an unblocked connection is rethrown to the bus (and its attempt cap).
     private bool IsCausedByPublishBlock(
         Exception failure, PublishBlockGate? gate, long blockCountBefore, CancellationToken cancellationToken) =>
         gate is not null

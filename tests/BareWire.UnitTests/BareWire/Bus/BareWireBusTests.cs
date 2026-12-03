@@ -30,7 +30,8 @@ public sealed class BareWireBusTests
             BoundedChannelFullMode fullMode = BoundedChannelFullMode.Wait,
             IRoutingKeyResolver? routingKeyResolver = null,
             TimeSpan? publisherRetryInitialDelay = null,
-            int? publisherMaxSendAttempts = null)
+            int? publisherMaxSendAttempts = null,
+            TimeSpan? shutdownDrainTimeout = null)
     {
         ITransportAdapter adapter = Substitute.For<ITransportAdapter>();
         adapter.TransportName.Returns("test");
@@ -71,7 +72,8 @@ public sealed class BareWireBusTests
             new NullInstrumentation(),
             routingKeyResolver: routingKeyResolver,
             publisherRetryInitialDelay: publisherRetryInitialDelay,
-            publisherMaxSendAttempts: publisherMaxSendAttempts);
+            publisherMaxSendAttempts: publisherMaxSendAttempts,
+            shutdownDrainTimeout: shutdownDrainTimeout);
 
         return (bus, adapter, serializer);
     }
@@ -336,6 +338,33 @@ public sealed class BareWireBusTests
         }
 
         await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhenTransportWaitsForever_ReturnsWithinTheDrainDeadline()
+    {
+        // Arrange — the transport waits on broker flow control for as long as the token allows (a blocked
+        // RabbitMQ publish connection), both in the loop and in the shutdown drain.
+        var (bus, adapter, _) = CreateBus(shutdownDrainTimeout: TimeSpan.FromMilliseconds(200));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        adapter.SendBatchAsync(
+                Arg.Any<IReadOnlyList<OutboundMessage>>(),
+                Arg.Any<CancellationToken>())
+            .Returns(async callInfo =>
+            {
+                entered.TrySetResult();
+                await Task.Delay(Timeout.Infinite, callInfo.ArgAt<CancellationToken>(1));
+                return (IReadOnlyList<SendResult>)[];
+            });
+        bus.StartPublishing();
+        await bus.PublishAsync(new BusTestMessage("stuck"), CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Act
+        Func<Task> dispose = async () => await bus.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        await dispose.Should().NotThrowAsync();
     }
 
     [Fact]
