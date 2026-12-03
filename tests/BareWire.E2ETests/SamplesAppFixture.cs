@@ -62,6 +62,8 @@ public sealed class SamplesAppFixture : IAsyncLifetime
             // Modular monolith sample on RabbitMQ (in-memory variant is proven separately, as a
             // subprocess, by InMemoryModularMonolithInMemorySmokeTests — no broker needed there).
             "inmemory-modular-monolith",
+            // Delayed redelivery sample: multi-level delayed redelivery on RabbitMQ (RabbitMQ only).
+            "delayed-redelivery",
         ];
 
         foreach (string resource in sampleResources)

@@ -29,5 +29,6 @@
     <ProjectReference Include="..\BareWire.Samples.ConsumerRoutingKeys\BareWire.Samples.ConsumerRoutingKeys.csproj" />
     <ProjectReference Include="..\BareWire.Samples.ConsumerDefinitionShowcase\BareWire.Samples.ConsumerDefinitionShowcase.csproj" />
     <ProjectReference Include="..\BareWire.Samples.InMemoryModularMonolith\BareWire.Samples.InMemoryModularMonolith.csproj" />
+    <ProjectReference Include="..\BareWire.Samples.DelayedRedelivery\BareWire.Samples.DelayedRedelivery.csproj" />
   </ItemGroup>
 </Project>

@@ -270,6 +270,19 @@ POST /orders            — place an order (validates CustomerId and Amount)
 GET  /orders/{orderId}  — { orderId, billingCaptured, shippingStatus, transport }
 ```
 
+### DelayedRedelivery
+
+RabbitMQ delayed redelivery (second-level retry) with short intervals while a downstream carrier API is
+simulated as unavailable. A failed shipment is retried in process once, then redelivered after 2 s, 4 s and
+6 s through level queues, and finally dead-lettered. The outage length is chosen per shipment, so one process
+shows both the recovery path and the dead-letter path. RabbitMQ only; see its
+[README](BareWire.Samples.DelayedRedelivery/README.md).
+
+```
+POST /shipments         — submit a shipment with a simulated outage ({ "destination": "Berlin", "outageSeconds": 5 })
+GET  /shipments/{id}    — attempts, redelivery levels and status (Pending / Delivered / DeadLettered)
+```
+
 ## Shared Projects
 
 - **BareWire.Samples.AppHost** — Aspire orchestrator for all samples (RabbitMQ + PostgreSQL + Dashboard)
