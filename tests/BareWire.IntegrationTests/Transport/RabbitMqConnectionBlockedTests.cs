@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
-using System.Text.RegularExpressions;
 using AwesomeAssertions;
 using BareWire.Transport.RabbitMQ.Internal;
 using Microsoft.Extensions.Logging;
@@ -12,9 +10,9 @@ namespace BareWire.IntegrationTests.Transport;
 /// Measures, on a real RabbitMQ broker, what a broker-wide memory alarm (<c>connection.blocked</c>) does to the
 /// adapter and the bus: consume acknowledgements keep flowing on the separate consume connection, a consumer that
 /// publishes through the bus stalls its sequential endpoint once the bounded outgoing channel is full, a delayed
-/// redelivery copy ends in a Nack with requeue, and a bus batch started on an already blocked publish connection is
-/// dropped after the maximum number of send attempts. The tests own their collection and broker; every test resets
-/// the alarm on disposal.
+/// redelivery copy ends in a Nack with requeue, and a bus batch started on an already blocked publish connection
+/// waits for the unblock and is then delivered, without being dropped. The tests own their collection and broker;
+/// every test resets the alarm on disposal.
 /// </summary>
 [Collection(RabbitMqConnectionBlockedIsolation.Name)]
 [Trait("Category", "Integration")]
@@ -266,8 +264,8 @@ public sealed class RabbitMqConnectionBlockedTests(AspireFixture fixture, ITestO
             + $"duplicatesAfterUnblock={handledAfterUnblock - 1}");
     }
 
-    [Fact(Timeout = 700_000)]
-    public async Task BusBatch_WhenPublishConnectionAlreadyBlocked_IsDroppedAfterMaxSendAttempts()
+    [Fact(Timeout = 300_000)]
+    public async Task BusBatch_WhenPublishConnectionAlreadyBlocked_IsDeliveredAfterUnblock()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string cs = fixture.GetRabbitMqConnectionString();
@@ -302,61 +300,48 @@ public sealed class RabbitMqConnectionBlockedTests(AspireFixture fixture, ITestO
             "BareWire-publish", s => s == "blocked", TimeSpan.FromSeconds(10), ct);
         publishBlocked.Should().BeTrue("the publish connection must be blocked (last state: {0})", publishState);
 
-        long publishedAt = Stopwatch.GetTimestamp();
         await bus.Bus.PublishAsync(new CbSideEvent("t4"), ct);
 
+        // The publisher must wait, not retry: a failed attempt would log a retry about one channel-open timeout
+        // (20 s) after the publish, and an exhausted batch would be dropped. Hold the alarm well past that.
         bool dropped = await logs.WaitForAsync(
             e => e.Level == LogLevel.Error
                 && e.Message.StartsWith("Publisher dropped a batch", StringComparison.Ordinal),
-            TimeSpan.FromSeconds(480),
+            TimeSpan.FromSeconds(75),
             ct);
-        double timeToDrop = Stopwatch.GetElapsedTime(publishedAt).TotalSeconds;
+        uint sideWhileBlocked = await inspector.ReadyCountAsync(side, ct);
+
+        await alarm.DisableAsync(ct);
+        bool delivered = await inspector.WaitForReadyAsync(side, count => count >= 1, TimeSpan.FromSeconds(60), ct);
+        uint sideAfterUnblock = await inspector.ReadyCountAsync(side, ct);
 
         IReadOnlyList<CbLogEntry> entries = logs.Entries;
-        CbLogEntry? dropEntry = entries.FirstOrDefault(
-            e => e.Level == LogLevel.Error
-                && e.Message.StartsWith("Publisher dropped a batch", StringComparison.Ordinal));
         CbLogEntry[] retries =
         [
             .. entries.Where(e => e.Message.StartsWith("Publisher batch send failed", StringComparison.Ordinal)),
         ];
-        int attempts = 0;
-        if (dropEntry is not null)
-        {
-            Match m = Regex.Match(
-                dropEntry.Message, @"after (\d+) attempt\(s\)", RegexOptions.CultureInvariant);
-            if (m.Success)
-            {
-                attempts = int.Parse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture);
-            }
-        }
-
-        string lastException = (retries.Length > 0 ? retries[^1].ExceptionType : null)
-            ?? dropEntry?.ExceptionType
-            ?? "none";
-
-        await alarm.DisableAsync(ct);
-        await Task.Delay(TimeSpan.FromSeconds(10), ct);
-        uint sideAfterUnblock = await inspector.ReadyCountAsync(side, ct);
+        // The harness captures Warning and above, so only the blocked transition is visible here.
+        CbLogEntry[] blockedWarnings =
+        [
+            .. entries.Where(e => e.Level == LogLevel.Warning
+                && e.Message.StartsWith("The broker blocked the RabbitMQ publish connection", StringComparison.Ordinal)),
+        ];
 
         output.WriteLine(
-            $"Blocked-connection batch drop: attempts={attempts} retries={retries.Length} lastException={lastException} "
-            + $"timeToDrop={timeToDrop:F0}s sideQueueAfterUnblock={sideAfterUnblock}");
+            $"Blocked-connection batch: dropLogged={dropped} retries={retries.Length} "
+            + $"sideQueueWhileBlocked={sideWhileBlocked} delivered={delivered} sideQueueAfterUnblock={sideAfterUnblock} "
+            + $"blockedWarnings={blockedWarnings.Length}");
 
         entries.Should().NotContain(
             e => e.Message.Contains("is a classic queue", StringComparison.Ordinal),
             "the source queue is a quorum queue, so no classic-queue warning is expected");
 
-        // Documents current behaviour: flip when the publisher no longer drops batches on a blocked publish connection.
-        dropped.Should().BeTrue("the bus batch is dropped once the send attempts are exhausted");
-
-        // Documents current behaviour: flip when the publisher no longer drops batches on a blocked publish connection.
-        attempts.Should().Be(10, "the drop entry reports the exhausted attempt limit");
-
-        // Documents current behaviour: flip when the publisher no longer drops batches on a blocked publish connection.
-        retries.Length.Should().Be(9, "every attempt before the last logs a retry");
-
-        // Documents current behaviour: flip when the publisher no longer drops batches on a blocked publish connection.
-        sideAfterUnblock.Should().Be(0u, "the dropped batch is lost today");
+        dropped.Should().BeFalse("a blocked publish connection is flow control, so the batch is not dropped");
+        retries.Should().BeEmpty("waiting for the unblock does not consume send attempts");
+        sideWhileBlocked.Should().Be(0u, "nothing reaches the broker while the publish connection is blocked");
+        blockedWarnings.Should().ContainSingle("the block is logged once, with the broker's reason")
+            .Which.Message.Should().Contain("low on memory");
+        delivered.Should().BeTrue("the batch is published once the alarm is cleared");
+        sideAfterUnblock.Should().Be(1u, "the batch is delivered exactly once after the unblock");
     }
 }

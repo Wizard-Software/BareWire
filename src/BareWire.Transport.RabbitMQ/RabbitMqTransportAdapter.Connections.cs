@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using BareWire.Transport.RabbitMQ.Internal;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
@@ -32,6 +33,10 @@ internal sealed partial class RabbitMqTransportAdapter
 
     private IConnection? _publishConnection;
 
+    // One block gate per publish connection, keyed by the connection object: a replaced connection has its own gate,
+    // so the blocked state of an old connection never leaks into its successor.
+    private readonly ConditionalWeakTable<IConnection, PublishBlockGate> _publishBlockGates = new();
+
     // 1 once the publish connection has been opened; read and written through Volatile.
     private int _publishConnectionOpenedOnce;
 
@@ -64,6 +69,74 @@ internal sealed partial class RabbitMqTransportAdapter
             return Task.CompletedTask;
         };
     }
+
+    // Tracks connection.blocked / connection.unblocked of the publish connection. A block is broker flow control, so
+    // SendBatchAsync waits on the gate instead of failing. The gate is also released when the connection shuts down or
+    // recovers (a recovered connection is a new socket and is not blocked), so no waiter can outlive its connection.
+    private void AttachPublishBlockHandling(IConnection connection)
+    {
+        PublishBlockGate gate = _publishBlockGates.GetOrCreateValue(connection);
+
+        connection.ConnectionBlockedAsync += (_, args) =>
+        {
+            if (gate.TryBlock())
+            {
+                LogPublishConnectionBlocked(args.Reason);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        connection.ConnectionUnblockedAsync += (_, _) =>
+        {
+            if (gate.TryUnblock())
+            {
+                LogPublishConnectionUnblocked();
+            }
+
+            return Task.CompletedTask;
+        };
+
+        connection.ConnectionShutdownAsync += (_, _) =>
+        {
+            gate.TryUnblock();
+            return Task.CompletedTask;
+        };
+
+        connection.RecoverySucceededAsync += (_, _) =>
+        {
+            gate.TryUnblock();
+            return Task.CompletedTask;
+        };
+    }
+
+    // Waits while the broker blocks the publish connection. Only the caller's token (shutdown) and the adapter's own
+    // dispose end the wait early; nothing else bounds it, because the broker decides when the alarm clears.
+    private async Task WaitForPublishUnblockAsync(PublishBlockGate gate, CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource linked =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeToken);
+
+        try
+        {
+            await gate.WaitUntilUnblockedAsync(linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(GetType().FullName);
+        }
+    }
+
+    // True when a failure of the publish step belongs to a block: the connection is blocked now or went through a
+    // block while the step ran (the client then fails the open channel request or the confirm wait of a connection
+    // whose socket the broker stopped reading). Such a failure is retried inside SendBatchAsync after the unblock.
+    private bool IsCausedByPublishBlock(
+        Exception failure, PublishBlockGate? gate, long blockCountBefore, CancellationToken cancellationToken) =>
+        gate is not null
+        && failure is not ObjectDisposedException
+        && !cancellationToken.IsCancellationRequested
+        && Volatile.Read(ref _disposed) == 0
+        && (gate.IsBlocked || gate.BlockCount != blockCountBefore);
 
     // Fast path: the open publish connection, synchronously and without allocating a task per batch.
     private ValueTask<IConnection> EnsurePublishConnectedAsync(bool boundOpen, CancellationToken cancellationToken)
@@ -149,6 +222,7 @@ internal sealed partial class RabbitMqTransportAdapter
                 .ConfigureAwait(false);
 
             AttachConnectionLogging(connection, PublishConnectionName);
+            AttachPublishBlockHandling(connection);
 
             // Publish, then re-check. Pairs with the CompareExchange on _disposed and the Interlocked.Exchange on
             // _publishConnection in DisposeAsync: whichever side runs second takes the connection out of the field
@@ -295,6 +369,15 @@ internal sealed partial class RabbitMqTransportAdapter
     [LoggerMessage(Level = LogLevel.Information,
         Message = "RabbitMQ publish connection established to {Host}:{Port}.")]
     private partial void LogPublishConnectionEstablished(string host, int port);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "The broker blocked the RabbitMQ publish connection (reason: {Reason}). "
+                  + "Publishing waits until the broker unblocks it.")]
+    private partial void LogPublishConnectionBlocked(string reason);
+
+    [LoggerMessage(Level = LogLevel.Information,
+        Message = "The broker unblocked the RabbitMQ publish connection. Publishing resumes.")]
+    private partial void LogPublishConnectionUnblocked();
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Closing a replaced RabbitMQ publish connection failed.")]
     private partial void LogReplacedConnectionCloseError(Exception ex);

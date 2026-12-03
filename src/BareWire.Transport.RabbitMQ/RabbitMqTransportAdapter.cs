@@ -153,150 +153,222 @@ internal sealed partial class RabbitMqTransportAdapter
         ArgumentNullException.ThrowIfNull(messages);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        // Every publication goes over the publish connection; the consume connection is never used here.
-        IConnection publishConnection;
-        try
-        {
-            publishConnection = await EnsurePublishConnectedAsync(boundOpen: false, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException and not ObjectDisposedException)
-        {
-            throw new BareWireTransportException(
-                message: "Failed to establish connection before sending batch.",
-                transportName: TransportName,
-                endpointAddress: null,
-                innerException: ex);
-        }
-
-        var channelOptions = new CreateChannelOptions(
-            publisherConfirmationsEnabled: true,
-            publisherConfirmationTrackingEnabled: true);
-
-        IChannel channel = await publishConnection
-            .CreateChannelAsync(channelOptions, cancellationToken)
-            .ConfigureAwait(false);
-
         var results = new SendResult[messages.Count];
-
-        // Memoize the mapping epoch keyed on the topology reference.
-        // ReferenceEquals is O(1) — recompute only when _options.Topology is reassigned.
-        // The pre-boxed object reference is reused for every message in the batch → zero
-        // per-message boxing allocation (the box is created once per topology change).
-        if (!ReferenceEquals(_cachedEpochTopology, _options.Topology))
-        {
-            _cachedEpochTopology = _options.Topology;
-            _cachedEpoch = MappingEpochCalculator.Compute(_options.Topology);
-            _cachedEpochBoxed = _cachedEpoch is { } e ? (object)e : null;
-        }
 
         // Opt-in guaranteed-routing: publish mandatory so the broker returns (rather than silently
         // drops) an unroutable message. Read once per batch (PERF) — the publish loop is single-writer.
         bool mandatory = _options.GuaranteedRouting;
 
-        try
+        // Index of the first message that has no result yet. A batch interrupted by a broker block resumes here
+        // on a fresh channel, so messages that were already confirmed are not published again.
+        int next = 0;
+
+        while (true)
         {
-            for (int i = 0; i < messages.Count; i++)
-            {
-                OutboundMessage outbound = messages[i];
-
-                bool hasExchangeHeader = outbound.Headers.TryGetValue("BW-Exchange", out string? headerExchange);
-                string exchange = hasExchangeHeader
-                    ? headerExchange!
-                    : _options.DefaultExchange;
-
-                // Fail-fast: throw only when the caller did NOT supply a BW-Exchange header AND no
-                // DefaultExchange is configured. If the header is present (even as ""), honour it —
-                // BareWireSendEndpoint uses BW-Exchange="" for the queue: scheme (AMQP default exchange).
-                if (!hasExchangeHeader && string.IsNullOrEmpty(_options.DefaultExchange))
-                {
-                    throw new BareWireConfigurationException(
-                        optionName: "Exchange",
-                        optionValue: exchange,
-                        expectedValue: "No exchange resolved for the outbound message. " +
-                                       "Configure a DefaultExchange, call MapExchange<T>(), " +
-                                       "or pass the BW-Exchange header on each publish call per ADR-002.");
-                }
-
-                ulong deliveryTag = (ulong)Interlocked.Increment(ref _deliveryTagCounter);
-
-                (BasicProperties props, Dictionary<string, object?> amqpHeaders) =
-                    _headerMapper.MapOutbound(outbound.Headers);
-
-                // Stamp the mapping epoch directly into the AMQP header dictionary (not into
-                // outbound.Headers) because RabbitMqHeaderMapper.MapOutbound deliberately drops
-                // all "BW-" prefixed canonical headers. The pre-boxed reference is reused for
-                // every message in the batch — zero per-message allocation when topology is stable.
-                if (_cachedEpochBoxed is not null)
-                {
-                    amqpHeaders[MappingEpochHeaderName] = _cachedEpochBoxed;
-                }
-
-                // ContentType is always set from the OutboundMessage's dedicated field
-                // (takes precedence over any "content-type" header in the dictionary).
-                if (!string.IsNullOrEmpty(outbound.ContentType))
-                {
-                    props.ContentType = outbound.ContentType;
-                }
-
-                if (amqpHeaders.Count > 0)
-                {
-                    props.Headers = amqpHeaders;
-                }
-
-                try
-                {
-                    await channel.BasicPublishAsync<BasicProperties>(
-                        exchange: exchange,
-                        routingKey: outbound.RoutingKey,
-                        mandatory: mandatory,
-                        basicProperties: props,
-                        body: outbound.Body,
-                        cancellationToken: cancellationToken).ConfigureAwait(false);
-
-                    results[i] = new SendResult(IsConfirmed: true, DeliveryTag: deliveryTag);
-                }
-                catch (PublishException ex) when (ex.IsReturn)
-                {
-                    // Guaranteed-routing mode only (mandatory:true): the broker accepted the publish
-                    // but could not route it to any queue and returned it (surfaced synchronously as
-                    // PublishException.IsReturn because the channel has publisher-confirm tracking on).
-                    // Report it as not confirmed so the caller (e.g. the outbox) retries instead of
-                    // treating an unroutable message as delivered. Continue the batch (per-message result).
-                    // SEC: log only the exchange + routing key (topology structure), never body/headers.
-                    LogPublishMessageReturned(exchange, outbound.RoutingKey);
-                    results[i] = new SendResult(IsConfirmed: false, DeliveryTag: deliveryTag);
-                }
-                catch (PublishException)
-                {
-                    // Broker sent a Nack — message was not durably stored. Continue the batch.
-                    results[i] = new SendResult(IsConfirmed: false, DeliveryTag: deliveryTag);
-                }
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            throw new BareWireTransportException(
-                message: "Connection-level failure during batch send.",
-                transportName: TransportName,
-                endpointAddress: null,
-                innerException: ex);
-        }
-        finally
-        {
+            // Every publication goes over the publish connection; the consume connection is never used here.
+            IConnection publishConnection;
             try
             {
-                await channel.CloseAsync(cancellationToken).ConfigureAwait(false);
+                publishConnection = await EnsurePublishConnectedAsync(boundOpen: false, cancellationToken)
+                    .ConfigureAwait(false);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException and not ObjectDisposedException)
             {
-                LogPublishChannelCloseError(ex);
+                throw new BareWireTransportException(
+                    message: "Failed to establish connection before sending batch.",
+                    transportName: TransportName,
+                    endpointAddress: null,
+                    innerException: ex);
             }
 
-            await channel.DisposeAsync().ConfigureAwait(false);
+            // A blocked connection is broker flow control, not a failure: wait for the unblock (bounded only by the
+            // caller's token) before a channel is opened or anything is published.
+            _publishBlockGates.TryGetValue(publishConnection, out PublishBlockGate? gate);
+            if (gate is { IsBlocked: true })
+            {
+                await WaitForPublishUnblockAsync(gate, cancellationToken).ConfigureAwait(false);
+            }
+
+            long blockCountBefore = gate?.BlockCount ?? 0;
+
+            var channelOptions = new CreateChannelOptions(
+                publisherConfirmationsEnabled: true,
+                publisherConfirmationTrackingEnabled: true);
+
+            IChannel channel;
+            try
+            {
+                channel = await publishConnection
+                    .CreateChannelAsync(channelOptions, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsCausedByPublishBlock(ex, gate, blockCountBefore, cancellationToken))
+            {
+                // The broker stopped reading the blocked connection, so the channel request timed out. Not a failure
+                // of the batch: wait at the top of the loop and open the channel again.
+                continue;
+            }
+
+            // Memoize the mapping epoch keyed on the topology reference.
+            // ReferenceEquals is O(1) — recompute only when _options.Topology is reassigned.
+            // The pre-boxed object reference is reused for every message in the batch → zero
+            // per-message boxing allocation (the box is created once per topology change).
+            if (!ReferenceEquals(_cachedEpochTopology, _options.Topology))
+            {
+                _cachedEpochTopology = _options.Topology;
+                _cachedEpoch = MappingEpochCalculator.Compute(_options.Topology);
+                _cachedEpochBoxed = _cachedEpoch is { } e ? (object)e : null;
+            }
+
+            bool interruptedByBlock = false;
+
+            try
+            {
+                for (; next < messages.Count; next++)
+                {
+                    OutboundMessage outbound = messages[next];
+
+                    bool hasExchangeHeader = outbound.Headers.TryGetValue("BW-Exchange", out string? headerExchange);
+                    string exchange = hasExchangeHeader
+                        ? headerExchange!
+                        : _options.DefaultExchange;
+
+                    // Fail-fast: throw only when the caller did NOT supply a BW-Exchange header AND no
+                    // DefaultExchange is configured. If the header is present (even as ""), honour it —
+                    // BareWireSendEndpoint uses BW-Exchange="" for the queue: scheme (AMQP default exchange).
+                    if (!hasExchangeHeader && string.IsNullOrEmpty(_options.DefaultExchange))
+                    {
+                        throw new BareWireConfigurationException(
+                            optionName: "Exchange",
+                            optionValue: exchange,
+                            expectedValue: "No exchange resolved for the outbound message. " +
+                                           "Configure a DefaultExchange, call MapExchange<T>(), " +
+                                           "or pass the BW-Exchange header on each publish call per ADR-002.");
+                    }
+
+                    ulong deliveryTag = (ulong)Interlocked.Increment(ref _deliveryTagCounter);
+
+                    (BasicProperties props, Dictionary<string, object?> amqpHeaders) =
+                        _headerMapper.MapOutbound(outbound.Headers);
+
+                    // Stamp the mapping epoch directly into the AMQP header dictionary (not into
+                    // outbound.Headers) because RabbitMqHeaderMapper.MapOutbound deliberately drops
+                    // all "BW-" prefixed canonical headers. The pre-boxed reference is reused for
+                    // every message in the batch — zero per-message allocation when topology is stable.
+                    if (_cachedEpochBoxed is not null)
+                    {
+                        amqpHeaders[MappingEpochHeaderName] = _cachedEpochBoxed;
+                    }
+
+                    // ContentType is always set from the OutboundMessage's dedicated field
+                    // (takes precedence over any "content-type" header in the dictionary).
+                    if (!string.IsNullOrEmpty(outbound.ContentType))
+                    {
+                        props.ContentType = outbound.ContentType;
+                    }
+
+                    if (amqpHeaders.Count > 0)
+                    {
+                        props.Headers = amqpHeaders;
+                    }
+
+                    try
+                    {
+                        await channel.BasicPublishAsync<BasicProperties>(
+                            exchange: exchange,
+                            routingKey: outbound.RoutingKey,
+                            mandatory: mandatory,
+                            basicProperties: props,
+                            body: outbound.Body,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                        results[next] = new SendResult(IsConfirmed: true, DeliveryTag: deliveryTag);
+                    }
+                    catch (PublishException ex) when (ex.IsReturn)
+                    {
+                        // Guaranteed-routing mode only (mandatory:true): the broker accepted the publish
+                        // but could not route it to any queue and returned it (surfaced synchronously as
+                        // PublishException.IsReturn because the channel has publisher-confirm tracking on).
+                        // Report it as not confirmed so the caller (e.g. the outbox) retries instead of
+                        // treating an unroutable message as delivered. Continue the batch (per-message result).
+                        // SEC: log only the exchange + routing key (topology structure), never body/headers.
+                        LogPublishMessageReturned(exchange, outbound.RoutingKey);
+                        results[next] = new SendResult(IsConfirmed: false, DeliveryTag: deliveryTag);
+                    }
+                    catch (PublishException)
+                    {
+                        // Broker sent a Nack — message was not durably stored. Continue the batch.
+                        results[next] = new SendResult(IsConfirmed: false, DeliveryTag: deliveryTag);
+                    }
+                    catch (Exception ex) when (IsCausedByPublishBlock(ex, gate, blockCountBefore, cancellationToken))
+                    {
+                        // The block broke this publish (channel closed or confirm wait timed out). Resume from this
+                        // message on a new channel once the broker unblocks. The message may already have reached
+                        // the broker, so it can be delivered twice (at-least-once), never lost.
+                        interruptedByBlock = true;
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                throw new BareWireTransportException(
+                    message: "Connection-level failure during batch send.",
+                    transportName: TransportName,
+                    endpointAddress: null,
+                    innerException: ex);
+            }
+            finally
+            {
+                if (interruptedByBlock)
+                {
+                    // The broker does not read this connection, so a close handshake would wait for its timeout.
+                    // Release the channel in the background (tracked, bounded by the dispose wait).
+                    TrackPendingClose(
+                        Task.Run(() => CloseInterruptedPublishChannelAsync(channel), CancellationToken.None));
+                }
+                else
+                {
+                    try
+                    {
+                        await channel.CloseAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogPublishChannelCloseError(ex);
+                    }
+
+                    await channel.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+
+            if (!interruptedByBlock)
+            {
+                return results;
+            }
+        }
+    }
+
+    // Never throws: closes a publish channel abandoned because of a broker block.
+    private async Task CloseInterruptedPublishChannelAsync(IChannel channel)
+    {
+        try
+        {
+            await channel.CloseAsync(_disposeToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            LogPublishChannelCloseError(ex);
         }
 
-        return results;
+        try
+        {
+            await channel.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            LogPublishChannelCloseError(ex);
+        }
     }
 
     public async IAsyncEnumerable<InboundMessage> ConsumeAsync(
