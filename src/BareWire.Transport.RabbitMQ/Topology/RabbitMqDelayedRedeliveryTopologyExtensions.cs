@@ -20,7 +20,8 @@ public static class RabbitMqDelayedRedeliveryTopologyExtensions
     /// </summary>
     /// <param name="topology">The RabbitMQ topology configurator.</param>
     /// <param name="endpointQueue">The endpoint queue that redelivered messages return to.</param>
-    /// <param name="intervals">One to 20 distinct positive intervals of whole seconds, in level order.</param>
+    /// <param name="intervals">One to 20 positive intervals of whole seconds, in level order. With the TTL plus
+    /// dead-letter cascade they must format to distinct level queue names.</param>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="endpointQueue"/> is empty or whitespace.</exception>
     /// <exception cref="BareWireConfigurationException">
@@ -38,7 +39,8 @@ public static class RabbitMqDelayedRedeliveryTopologyExtensions
     /// <param name="topology">The RabbitMQ topology configurator.</param>
     /// <param name="endpointQueue">The endpoint queue that redelivered messages return to.</param>
     /// <param name="strategy">The broker mechanism.</param>
-    /// <param name="intervals">One to 20 distinct positive intervals of whole seconds, in level order.</param>
+    /// <param name="intervals">One to 20 positive intervals of whole seconds, in level order. With the TTL plus
+    /// dead-letter cascade they must format to distinct level queue names.</param>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="endpointQueue"/> is empty or whitespace.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="strategy"/> is not a defined value.</exception>

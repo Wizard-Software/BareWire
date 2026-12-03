@@ -110,8 +110,8 @@ Operational notes for the native strategy:
 
 Validation runs when you call `DeclareDelayedRedelivery`, before anything is declared, and throws `BareWireConfigurationException`:
 
-- 1 to 20 distinct intervals, each a positive number of whole seconds and at most 2^32 - 1 ms (the broker `x-message-ttl` limit, which the adapter applies to both strategies).
-- A level queue name of at most 255 bytes of UTF-8 (TTL plus dead-letter cascade only). Names are validated strictly, so invalid Unicode such as a lone surrogate is rejected.
+- 1 to 20 intervals, each a positive number of whole seconds and at most 2^32 - 1 ms (the broker `x-message-ttl` limit, which the adapter applies to both strategies).
+- With the TTL plus dead-letter cascade, intervals that format to distinct level queue names, and a level queue name of at most 255 bytes of UTF-8. `NativeDeliveryTime` declares no level queues, so it accepts repeated intervals. Names are validated strictly, so invalid Unicode such as a lone surrogate is rejected.
 - An endpoint queue name that does not contain `.delayed-redelivery.`.
 - A level queue name that is not already declared with `DeclareQueue`.
 

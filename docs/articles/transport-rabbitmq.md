@@ -207,7 +207,7 @@ How the transport redelivers a message:
 - A message is dead-lettered without being published when the delay is not a whole number of seconds or the level queue name is longer than 255 bytes of UTF-8 (TTL plus dead-letter cascade only), or an AMQP short string property of the copy is longer than 255 UTF-8 bytes.
 - A message is also dead-lettered without being published when the headers of the copy would not fit one AMQP frame (`frame_max`, 128 KiB by default, or the value the publish connection negotiated). A header that fitted the original can grow in the copy, for example when invalid UTF-8 bytes in a value become the three-byte replacement character.
 - There is no limiter for outstanding confirms; the number of unconfirmed publishes on a channel is bounded by the endpoint `ConcurrentMessageLimit`.
-- The longest supported delay is 4 294 967 295 ms (about 49.7 days), the broker `x-message-ttl` limit.
+- The longest configurable interval is 4 294 967 seconds (about 49.7 days): intervals are whole seconds and at most 2^32 - 1 ms, the broker `x-message-ttl` limit, which the adapter also applies to `NativeDeliveryTime`.
 - Inbox deduplication across redelivery cycles needs a producer-assigned `MessageId`; a message without one is a new message on each cycle from the Inbox point of view.
 
 ### Startup topology validation

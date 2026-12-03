@@ -61,7 +61,7 @@ app.MapPost("/transfers", async (
 
 ## Inbox Deduplication
 
-The `TransactionalOutboxMiddleware` automatically deduplicates messages on the consumer side using a two-phase lock mechanism. The composite inbox key is `(MessageId, ConsumerType)` — the same message can be processed by different consumers independently, but the same consumer will never process it twice.
+The `TransactionalOutboxMiddleware` automatically deduplicates messages on the consumer side using a two-phase lock mechanism. The composite inbox key is `(MessageId, ConsumerType)`, where `ConsumerType` is the receive endpoint name — the same message is processed once per endpoint, and independently on different endpoints. The entry is marked processed only after every consumer of the delivery succeeds, so a redelivered copy runs all consumers of the endpoint again.
 
 > See: [Inbox Deduplication](inbox.md) for full details on configuration, composite keys, and multi-consumer patterns
 
