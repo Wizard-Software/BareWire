@@ -13,12 +13,11 @@ The inbox pattern prevents duplicate message processing when the broker redelive
 
 ### Composite Key
 
-The inbox key is `(MessageId, ConsumerType)`. This means:
+The inbox key is `(MessageId, ConsumerType)`, where `ConsumerType` is the receive endpoint name (the `BW-MessageType` header, then a type name, are fallbacks used only when no endpoint name is available). This means:
 
-- The **same message** can be processed by **different consumers** independently (e.g. `EmailConsumer` and `AuditConsumer` both process `PaymentReceived`)
-- The **same consumer** will never process the **same message** twice on the same endpoint
-
-`ConsumerType` is derived from the endpoint name, the `BW-MessageType` header, or the consumer class name as a fallback.
+- The **same message** is processed once per **endpoint**: deduplication covers the whole delivery on that endpoint, not each consumer separately
+- The same message delivered to **different endpoints** (e.g. an `email` queue and an `audit` queue both bound to `PaymentReceived`) is processed independently on each of them
+- The entry is marked processed only after **every** consumer of the delivery has succeeded. When one consumer succeeds and another throws, nothing is marked processed, so a redelivered copy runs every consumer of the endpoint again, including the ones that already succeeded. Their transactional work rolls back together, but non-transactional side effects of each consumer must be idempotent
 
 ### Two-Phase Lock
 
