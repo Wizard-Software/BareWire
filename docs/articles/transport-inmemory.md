@@ -339,7 +339,7 @@ Routing, settlement and dead-lettering mirror the RabbitMQ transport: the same e
 | Topology at runtime | Can be declared at any time | Sealed when the bus starts; declaring a different topology later fails. Saga timeouts use the transport's native scheduler instead of runtime delay queues |
 | Unsupported features | — | `Headers` and `ConsistentHash` exchanges, queue arguments such as TTL, `x-max-length`, `x-max-length-bytes` and `x-expires`, and `TransportAffinity.ConsistentHash` fail at startup with a configuration error |
 | Ordering | Single active consumer via a queue argument | `TransportAffinity.SingleActiveConsumer` is honored natively (one runner per queue in the process) |
-| Delayed redelivery | A TTL queue and dead-letter exchange cascade, one queue per level | An in-process timer that writes a copy back to the same queue; the longest delay is about 49.7 days, and pending copies are lost on restart or crash |
+| Delayed redelivery | A TTL queue and dead-letter exchange cascade, one queue per level (default), or the experimental `NativeDeliveryTime` strategy, where the broker holds the copy until its delivery time | An in-process timer that writes a copy back to the same queue; the longest delay is about 49.7 days, and pending copies are lost on restart or crash |
 | Message size | `max_message_size` (16 MiB by default in 4.x) | `MaxMessageSize` (16 MiB by default); larger bodies are not confirmed with `reason=oversized` |
 | Isolation between services | Virtual hosts and per-user permissions | None — every module is the same process |
 
@@ -630,3 +630,4 @@ services.
 - [Outbox](outbox.md) and [Inbox](inbox.md)
 - [Saga](saga.md) — scheduled timeouts
 - [Observability](observability.md) — metrics export and health checks
+- [Delayed Redelivery](delayed-redelivery.md) - second-level retry and its limits on this transport

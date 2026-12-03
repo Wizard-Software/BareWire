@@ -68,4 +68,5 @@ The wire format and the stateful stores are independent of the transport:
 
 - [Configuration](configuration.md) — registration patterns in depth
 - [Custom Serializers](custom-serializers.md)
+- [Delayed Redelivery](delayed-redelivery.md) - which transports support second-level retry
 - [API Reference](../api/index.md)

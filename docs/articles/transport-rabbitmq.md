@@ -187,7 +187,7 @@ queues. See [Retry and Dead Letter Queues](retry-and-dlq.md).
 
 ## Delayed redelivery
 
-Delayed redelivery (second-level retry) holds a message that failed its in-process retries for a longer interval before it returns to the endpoint queue. Enable it with `UseDelayedRedelivery` on a receive endpoint, or on a single consumer inside `Consumer<TConsumer, TMessage>(c => ...)`; both accept the same configuration delegate (`Intervals`, `Handle`, `Ignore`, `FullRetryEachCycle`) and the consumer form overrides the endpoint one. The level queues it publishes to must be declared with `DeclareDelayedRedelivery` (see [Topology](topology.md)).
+Delayed redelivery (second-level retry) holds a message that failed its in-process retries for a longer interval before it returns to the endpoint queue. Enable it with `UseDelayedRedelivery` on a receive endpoint, or on a single consumer inside `Consumer<TConsumer, TMessage>(c => ...)`; both accept the same configuration delegate (`Intervals`, `Handle`, `Ignore`, `FullRetryEachCycle`) and the consumer form overrides the endpoint one. The level queues it publishes to must be declared with `DeclareDelayedRedelivery`; configuration, limits and operations are covered in [Delayed Redelivery](delayed-redelivery.md).
 
 ```csharp
 rmq.ReceiveEndpoint("orders", e =>

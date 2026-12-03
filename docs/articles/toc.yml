@@ -16,6 +16,8 @@
   href: flow-control.md
 - name: Retry and DLQ
   href: retry-and-dlq.md
+- name: Delayed Redelivery
+  href: delayed-redelivery.md
 - name: Custom Serializers
   href: custom-serializers.md
 - name: MessagePack Serialization

@@ -49,6 +49,8 @@ builder.Services.AddBareWireOutbox(
 
 `InboxLockTimeout` must still exceed the longest consumer run time, including in-process retries; otherwise the lock expires during processing and the message may be processed twice. When an endpoint uses `UseDelayedRedelivery`, the inbox settings also constrain its schedule: every delayed redelivery level must be at least `InboxLockTimeout + max(5 s, 10 %)` (35 s with the defaults), and the schedule total must stay below `InboxRetention`. A violation fails bus start with `BareWireConfigurationException`; a bus without such an endpoint starts normally. Keep the schedule well below `InboxRetention`, so that a returning copy, any queue backlog and its processing finish before the inbox row is purged; otherwise a duplicate passes deduplication. `InboxRetention` must exceed `InboxLockTimeout` plus the margin, otherwise no delayed redelivery schedule is possible. A shorter schedule requires lowering `InboxLockTimeout`.
 
+See also: [Delayed Redelivery](delayed-redelivery.md) - schedule, guarantees and operations.
+
 ## Preserving MessageId on Re-Publish
 
 For inbox deduplication to work across re-publishes of the same logical message, pass the original `MessageId` as a header:

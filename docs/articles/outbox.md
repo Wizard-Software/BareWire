@@ -65,7 +65,7 @@ The `TransactionalOutboxMiddleware` automatically deduplicates messages on the c
 
 > See: [Inbox Deduplication](inbox.md) for full details on configuration, composite keys, and multi-consumer patterns
 
-When an endpoint uses `UseDelayedRedelivery`, each delayed redelivery level must be at least `InboxLockTimeout + max(5 s, 10 %)` (35 s with the defaults) and the schedule total must stay below `InboxRetention`; otherwise bus start fails with `BareWireConfigurationException`. Keep the schedule well below `InboxRetention`, and keep `InboxLockTimeout` above the longest consumer run time including in-process retries, or the message may be processed twice.
+When an endpoint uses `UseDelayedRedelivery`, each delayed redelivery level must be at least `InboxLockTimeout + max(5 s, 10 %)` (35 s with the defaults) and the schedule total must stay below `InboxRetention`; otherwise bus start fails with `BareWireConfigurationException`. Keep the schedule well below `InboxRetention`, and keep `InboxLockTimeout` above the longest consumer run time including in-process retries, or the message may be processed twice. See also: [Delayed Redelivery](delayed-redelivery.md).
 
 ## Consumer Business Writes: Single-Commit vs 2PC
 

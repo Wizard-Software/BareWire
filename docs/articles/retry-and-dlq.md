@@ -52,6 +52,7 @@ Retries run inside the process, while the message is still being handled:
 - The consumer concurrency slot and the sequential read loop (or the per-key ordered lane) are held as well, so one poisoned message can stall the endpoint for the whole backoff. With the maximum configuration (100 retries of 1 hour each) that is about 100 hours, and the bus health check can report `Degraded` meanwhile.
 - The broker may give up before the backoff ends: RabbitMQ closes the channel after `consumer_timeout` (30 minutes by default), Azure Service Bus message locks expire, SQS makes the message visible again after the visibility timeout, and Kafka triggers a rebalance after `max.poll.interval.ms`. The limits above do not account for these timeouts.
 - Keep consumer backoffs short, or rely on the dead letter queue and redelivery for longer delays.
+- See [Delayed Redelivery](delayed-redelivery.md) - second-level retry that waits outside the consumer.
 
 ## Dead Letter Exchange (DLX)
 

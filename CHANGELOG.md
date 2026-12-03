@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Docs: a Delayed Redelivery article covering configuration, level queue limits, delivery guarantees, the inbox and endpoints with several consumers, transport support and operator checks.
 - Samples: `BareWire.Samples.DelayedRedelivery`, a RabbitMQ sample of `UseDelayedRedelivery` with short intervals (2 s / 4 s / 6 s). A consumer rides out a simulated carrier outage across the redelivery levels, and a shipment whose outage outlasts every level lands in the dead-letter queue. It runs from the samples AppHost and has an end-to-end smoke test.
 - Outbox: when an endpoint uses `UseDelayedRedelivery`, bus start now validates the delayed redelivery schedule against the inbox settings. Every level must be at least `InboxLockTimeout + max(5 s, 10 %)` (35 s with the defaults) and the schedule total must stay below `InboxRetention`; otherwise `StartAsync` fails with `BareWireConfigurationException`. A bus without such an endpoint is not affected. A shorter schedule requires lowering `InboxLockTimeout`
 - Observability: delayed redelivery metrics `barewire.messages.redelivery_scheduled`, `barewire.messages.redelivery_exhausted`, `barewire.messages.redelivery_failed` and `barewire.messages.redelivery_deferred`, plus `barewire.redelivery.outcome` / `barewire.redelivery.reason` / `error.type` attributes on the `delayed_redelivery` span
