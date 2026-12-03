@@ -55,5 +55,7 @@
   href: masstransit-interop.md
 - name: Advanced Patterns
   href: advanced-patterns.md
+- name: Experimental Diagnostics
+  href: experimental-diagnostics.md
 - name: Benchmark Report
   href: benchmark-report.md
