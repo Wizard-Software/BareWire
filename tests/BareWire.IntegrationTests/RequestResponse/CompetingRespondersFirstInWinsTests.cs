@@ -153,7 +153,7 @@ public sealed class CompetingRespondersFirstInWinsTests(AspireFixture fixture)
 
         await channel.QueueDeclareAsync(
             queue: queueName,
-            durable: false,
+            durable: true,
             exclusive: false,
             autoDelete: true,
             arguments: null,

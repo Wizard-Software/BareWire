@@ -134,7 +134,7 @@ public sealed class RabbitMqGuaranteedRoutingTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchange, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queue, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queue, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchange, queue, routingKey);
         await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
 
@@ -209,7 +209,7 @@ public sealed class RabbitMqGuaranteedRoutingTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchange, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queue, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queue, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchange, queue, boundKey);
         await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
 

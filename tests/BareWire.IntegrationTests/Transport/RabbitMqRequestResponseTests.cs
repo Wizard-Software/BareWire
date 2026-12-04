@@ -54,7 +54,7 @@ public sealed class RabbitMqRequestResponseTests(AspireFixture fixture)
         CancellationToken ct)
     {
         var configurator = new RabbitMqTopologyConfigurator();
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         await adapter.DeployTopologyAsync(configurator.Build(), ct).ConfigureAwait(false);
     }
 
@@ -461,7 +461,7 @@ public sealed class RabbitMqRequestResponseTests(AspireFixture fixture)
 
         await channel.QueueDeclareAsync(
             queue: queueName,
-            durable: false,
+            durable: true,
             exclusive: false,
             autoDelete: false,
             arguments: null,

@@ -50,12 +50,12 @@ public sealed class RetryStormOutboxTests(AspireFixture fixture)
 
         // Main exchange and queue
         configurator.DeclareExchange(exchangeName, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchangeName, queueName, routingKey: queueName);
 
         // DLQ exchange and queue (simulating where Nacked-without-requeue messages go)
         configurator.DeclareExchange(dlqExchangeName, ExchangeType.Fanout, durable: false, autoDelete: false);
-        configurator.DeclareQueue(dlqQueueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(dlqQueueName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(dlqExchangeName, dlqQueueName, routingKey: string.Empty);
 
         await adapter.DeployTopologyAsync(configurator.Build(), ct);

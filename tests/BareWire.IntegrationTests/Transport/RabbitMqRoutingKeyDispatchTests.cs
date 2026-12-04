@@ -217,7 +217,7 @@ public sealed class RabbitMqRoutingKeyDispatchTests(AspireFixture fixture)
                     rmq.ConfigureTopology(t =>
                     {
                         t.DeclareExchange(exchange, ExchangeType.Topic, durable: false, autoDelete: false);
-                        t.DeclareQueue(queue, durable: false, autoDelete: false);
+                        t.DeclareQueue(queue, durable: true, autoDelete: false);
                         t.BindExchangeToQueue(exchange, queue, routingKey: "#");
                     });
 

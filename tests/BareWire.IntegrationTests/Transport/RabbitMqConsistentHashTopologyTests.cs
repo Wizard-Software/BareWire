@@ -59,8 +59,8 @@ public sealed class RabbitMqConsistentHashTopologyTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.ConsistentHash, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queue1, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queue2, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queue1, durable: true, autoDelete: false);
+        configurator.DeclareQueue(queue2, durable: true, autoDelete: false);
         // For a consistent-hash exchange the binding routing key is the queue weight (an integer).
         configurator.BindExchangeToQueue(exchangeName, queue1, routingKey: "1");
         configurator.BindExchangeToQueue(exchangeName, queue2, routingKey: "1");
@@ -91,9 +91,9 @@ public sealed class RabbitMqConsistentHashTopologyTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.ConsistentHash, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queue1, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queue2, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queue3, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queue1, durable: true, autoDelete: false);
+        configurator.DeclareQueue(queue2, durable: true, autoDelete: false);
+        configurator.DeclareQueue(queue3, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchangeName, queue1, routingKey: "1");
         configurator.BindExchangeToQueue(exchangeName, queue2, routingKey: "1");
         configurator.BindExchangeToQueue(exchangeName, queue3, routingKey: "1");

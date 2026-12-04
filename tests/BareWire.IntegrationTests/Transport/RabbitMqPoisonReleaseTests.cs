@@ -190,9 +190,9 @@ public sealed class RabbitMqPoisonReleaseTests(AspireFixture fixture) : IClassFi
         // Deploy topology: source queue with DLX → DLX → DLQ with binding.
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(dlxName, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(dlqName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(dlqName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(dlxName, dlqName, routingKey: dlqName);
-        configurator.DeclareQueue(srcQueue, durable: false, autoDelete: false,
+        configurator.DeclareQueue(srcQueue, durable: true, autoDelete: false,
             configure: q => q.DeadLetterExchange(dlxName).DeadLetterRoutingKey(dlqName));
         await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
 
@@ -285,7 +285,7 @@ public sealed class RabbitMqPoisonReleaseTests(AspireFixture fixture) : IClassFi
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(dlxName, ExchangeType.Direct, durable: false, autoDelete: false);
         // Intentionally NO DeclareQueue / BindExchangeToQueue for dlxName.
-        configurator.DeclareQueue(srcQueue, durable: false, autoDelete: false,
+        configurator.DeclareQueue(srcQueue, durable: true, autoDelete: false,
             configure: q => q.DeadLetterExchange(dlxName).DeadLetterRoutingKey("no-such-queue"));
         await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
 

@@ -1457,11 +1457,11 @@ internal sealed class DelayedRedeliveryOutboxHost : IAsyncDisposable
 
         topology.DeclareQueue(
             scenario.EndpointName,
-            durable: false,
+            durable: true,
             autoDelete: false,
             configure: q => q.DeadLetterExchange(scenario.DeadLetterExchange));
-        topology.DeclareQueue(scenario.EffectsQueue, durable: false, autoDelete: false);
-        topology.DeclareQueue(scenario.DeadLetterQueue, durable: false, autoDelete: false);
+        topology.DeclareQueue(scenario.EffectsQueue, durable: true, autoDelete: false);
+        topology.DeclareQueue(scenario.DeadLetterQueue, durable: true, autoDelete: false);
 
         topology.BindExchangeToQueue(scenario.OrdersExchange, scenario.EndpointName, string.Empty);
         topology.BindExchangeToQueue(scenario.EffectsExchange, scenario.EffectsQueue, string.Empty);

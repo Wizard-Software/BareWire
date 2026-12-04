@@ -64,7 +64,7 @@ public sealed class RabbitMqE2ETests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchangeName, queueName, routingKey: queueName);
         await adapter.DeployTopologyAsync(configurator.Build(), ct);
 
@@ -314,7 +314,7 @@ public sealed class RabbitMqE2ETests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchangeName, queueName, routingKey: queueName);
         TopologyDeclaration topology = configurator.Build();
 
@@ -371,9 +371,9 @@ public sealed class RabbitMqE2ETests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(dlqExchangeName, ExchangeType.Fanout, durable: false, autoDelete: false);
-        configurator.DeclareQueue(dlqQueueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(dlqQueueName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(dlqExchangeName, dlqQueueName, routingKey: string.Empty);
-        configurator.DeclareQueue(mainQueueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(mainQueueName, durable: true, autoDelete: false);
         await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
 
         // Publish a message to the main queue (via default exchange, routing key = queue name)
@@ -463,7 +463,7 @@ public sealed class RabbitMqE2ETests(AspireFixture fixture)
         string queueName = $"e2e-rr-q-{suffix}";
 
         var configurator = new RabbitMqTopologyConfigurator();
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
 
         // Start a responder that echoes TestPaymentRequest as TestPaymentResponse
@@ -543,7 +543,7 @@ public sealed class RabbitMqE2ETests(AspireFixture fixture)
         string queueName = $"e2e-rr-timeout-{suffix}";
 
         var configurator = new RabbitMqTopologyConfigurator();
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
 
         var connectionUri2 = new Uri(fixture.GetRabbitMqConnectionString());
@@ -596,7 +596,7 @@ public sealed class RabbitMqE2ETests(AspireFixture fixture)
 
         // Deploy a plain queue (default exchange routes by routing key = queue name)
         var configurator = new RabbitMqTopologyConfigurator();
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
 
         const int TotalMessages = 10;

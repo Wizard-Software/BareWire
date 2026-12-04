@@ -55,7 +55,7 @@ public sealed class ConnectionDropReconnectTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchangeName, queueName, routingKey: queueName);
         await adapter.DeployTopologyAsync(configurator.Build(), ct);
 

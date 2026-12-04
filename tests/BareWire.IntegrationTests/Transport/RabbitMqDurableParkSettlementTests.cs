@@ -95,9 +95,9 @@ public sealed class RabbitMqDurableParkSettlementTests(AspireFixture fixture)
 
         // Deploy topology: source queue → DLX → DLQ
         var configurator = new RabbitMqTopologyConfigurator();
-        configurator.DeclareQueue(srcQueue, durable: false, autoDelete: false);
+        configurator.DeclareQueue(srcQueue, durable: true, autoDelete: false);
         configurator.DeclareExchange(dlxName, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(dlqName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(dlqName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(dlxName, dlqName, routingKey: dlqName);
         await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
 
@@ -151,7 +151,7 @@ public sealed class RabbitMqDurableParkSettlementTests(AspireFixture fixture)
 
         // Deploy: source queue + DLX with NO bound queue — mandatory publish will be returned.
         var configurator = new RabbitMqTopologyConfigurator();
-        configurator.DeclareQueue(srcQueue, durable: false, autoDelete: false);
+        configurator.DeclareQueue(srcQueue, durable: true, autoDelete: false);
         configurator.DeclareExchange(dlxName, ExchangeType.Direct, durable: false, autoDelete: false);
         await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
 

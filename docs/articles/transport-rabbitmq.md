@@ -177,6 +177,12 @@ per-key ordering. See [Publishing and Consuming](publishing-and-consuming.md),
 [Consumer Routing Keys](consumer-routing-keys.md), and
 [Per-Key Consumer Ordering](per-key-ordering.md).
 
+> [!NOTE]
+> RabbitMQ 4.3 and later reject a queue that is both non-durable and non-exclusive, unless the broker
+> permits the deprecated `transient_nonexcl_queues` feature. Declare queues with `durable: true` (the
+> default of `DeclareQueue` and `DeclareTopology`). Combine it with `autoDelete: true` when the queue
+> should disappear once its last consumer disconnects.
+
 ## Settlement and dead-lettering
 
 When a consumer succeeds the message is acknowledged; when it throws, BareWire retries up to

@@ -94,9 +94,9 @@ Action<IRabbitMqConfigurator> configureRabbitMq = rmq =>
         // durable, non-auto-delete, Fanout). DeclareRequestExchange<T> auto-derives the name.
         t.DeclareRequestExchange<PingRequest>();
 
-        // Declare the per-instance responder queue: non-durable (not needed across broker
-        // restarts), autoDelete:true (broker reclaims on disconnect — no orphaned queues).
-        t.DeclareQueue(responderQueue, durable: false, autoDelete: true, configure: _ => { });
+        // Declare the per-instance responder queue: durable, because RabbitMQ 4.3+ rejects non-durable,
+        // non-exclusive queues; autoDelete:true (broker reclaims it on disconnect — no orphaned queues).
+        t.DeclareQueue(responderQueue, durable: true, autoDelete: true, configure: _ => { });
 
         // Bind the responder queue to the fanout exchange with an empty routing key.
         // Fanout exchanges ignore the routing key; the binding delivers every message

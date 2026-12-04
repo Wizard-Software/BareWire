@@ -1167,14 +1167,14 @@ internal static class CbBusFactory
         if (options.SideExchange is { } side && options.SideQueue is { } sideQueue)
         {
             t.DeclareExchange(side, ExchangeType.Fanout, durable: false);
-            t.DeclareQueue(sideQueue, durable: false, autoDelete: false);
+            t.DeclareQueue(sideQueue, durable: true, autoDelete: false);
             t.BindExchangeToQueue(side, sideQueue, string.Empty);
         }
 
         if (options.EchoExchange is { } echo && options.EchoQueue is { } echoQueue)
         {
             t.DeclareExchange(echo, ExchangeType.Fanout, durable: false);
-            t.DeclareQueue(echoQueue, durable: false, autoDelete: false);
+            t.DeclareQueue(echoQueue, durable: true, autoDelete: false);
             t.BindExchangeToQueue(echo, echoQueue, string.Empty);
         }
 

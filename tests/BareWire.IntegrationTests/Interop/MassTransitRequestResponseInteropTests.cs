@@ -287,7 +287,7 @@ public sealed class MassTransitRequestResponseInteropTests(AspireFixture fixture
             .CreateChannelAsync(cancellationToken: cts.Token);
         await setupChannel.QueueDeclareAsync(
             queue: queueName,
-            durable: false,
+            durable: true,
             exclusive: false,
             autoDelete: true,
             arguments: null,

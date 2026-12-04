@@ -103,8 +103,8 @@ public sealed class RabbitMqMappingEpochStampingTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.ConsistentHash, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queue1, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queue2, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queue1, durable: true, autoDelete: false);
+        configurator.DeclareQueue(queue2, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchangeName, queue1, routingKey: "1");
         configurator.BindExchangeToQueue(exchangeName, queue2, routingKey: "1");
         TopologyDeclaration topology = configurator.Build();
@@ -171,7 +171,7 @@ public sealed class RabbitMqMappingEpochStampingTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchangeName, queueName, routingKey: queueName);
         TopologyDeclaration topology = configurator.Build();
 
@@ -227,7 +227,7 @@ public sealed class RabbitMqMappingEpochStampingTests(AspireFixture fixture)
         // Deploy to broker via a temporary adapter (topology set, so deploy works).
         var deployConfigurator = new RabbitMqTopologyConfigurator();
         deployConfigurator.DeclareExchange(exchangeName, ExchangeType.ConsistentHash, durable: false, autoDelete: false);
-        deployConfigurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        deployConfigurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         deployConfigurator.BindExchangeToQueue(exchangeName, queueName, routingKey: "1");
         TopologyDeclaration deployTopology = deployConfigurator.Build();
 
@@ -286,8 +286,8 @@ public sealed class RabbitMqMappingEpochStampingTests(AspireFixture fixture)
         // Build T1 (2 queues).
         var configurator1 = new RabbitMqTopologyConfigurator();
         configurator1.DeclareExchange(exchangeName, ExchangeType.ConsistentHash, durable: false, autoDelete: false);
-        configurator1.DeclareQueue(queue1, durable: false, autoDelete: false);
-        configurator1.DeclareQueue(queue2, durable: false, autoDelete: false);
+        configurator1.DeclareQueue(queue1, durable: true, autoDelete: false);
+        configurator1.DeclareQueue(queue2, durable: true, autoDelete: false);
         configurator1.BindExchangeToQueue(exchangeName, queue1, routingKey: "1");
         configurator1.BindExchangeToQueue(exchangeName, queue2, routingKey: "1");
         TopologyDeclaration topology1 = configurator1.Build();
@@ -324,9 +324,9 @@ public sealed class RabbitMqMappingEpochStampingTests(AspireFixture fixture)
         // Build T2 (3 queues — adds queue3 to broker and to topology).
         var configurator2 = new RabbitMqTopologyConfigurator();
         configurator2.DeclareExchange(exchangeName, ExchangeType.ConsistentHash, durable: false, autoDelete: false);
-        configurator2.DeclareQueue(queue1, durable: false, autoDelete: false);
-        configurator2.DeclareQueue(queue2, durable: false, autoDelete: false);
-        configurator2.DeclareQueue(queue3, durable: false, autoDelete: false);
+        configurator2.DeclareQueue(queue1, durable: true, autoDelete: false);
+        configurator2.DeclareQueue(queue2, durable: true, autoDelete: false);
+        configurator2.DeclareQueue(queue3, durable: true, autoDelete: false);
         configurator2.BindExchangeToQueue(exchangeName, queue1, routingKey: "1");
         configurator2.BindExchangeToQueue(exchangeName, queue2, routingKey: "1");
         configurator2.BindExchangeToQueue(exchangeName, queue3, routingKey: "1");

@@ -103,14 +103,14 @@ internal sealed partial class TransferPublisher(
         _channel = await _connection.CreateChannelAsync(cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
-        // Bit-identical to the DeclareTopology call in Program.cs: Topic / durable:false / autoDelete:false.
+        // Bit-identical to the DeclareTopology call in Program.cs: Topic / durable:true / autoDelete:false.
         // ExchangeType here is RabbitMQ.Client.ExchangeType (static class with string constants),
         // imported via 'using RabbitMQ.Client;' above — a separate file from Program.cs, which uses
         // BareWire.Abstractions.ExchangeType (enum). No ambiguous-reference collision.
         await _channel.ExchangeDeclareAsync(
             exchange: ExchangeName,
             type: ExchangeType.Topic,
-            durable: false,
+            durable: true,
             autoDelete: false,
             arguments: null,
             cancellationToken: cancellationToken).ConfigureAwait(false);

@@ -10,7 +10,7 @@ consumer, plus the opt-in transport-level `DeclareTopology` helper applied at en
 |---|----------|-----------------|
 | 1 | **Retry policy inside the definition** — `consumer.Retry(r => r.Exponential(4, 200 ms, 2 s))` | `TransferConsumerDefinition.Configure` |
 | 2 | **Routing-key patterns inside the definition** — `consumer.RoutingKeys("transfer.eu.*", "transfer.eu.priority")` | `TransferConsumerDefinition.Configure` |
-| 3 | **Opt-in transport topology** — `c.DeclareTopology(exchange, queue, bindingKey, ExchangeType.Topic, durable: false)` | `Program.cs`, at endpoint registration |
+| 3 | **Opt-in transport topology** — `c.DeclareTopology(exchange, queue, bindingKey, ExchangeType.Topic)` | `Program.cs`, at endpoint registration |
 
 ## Architecture
 
@@ -51,7 +51,7 @@ flowchart LR
 - **Raw-first, typed dispatch.** `TransferPublisher` is a plain `RabbitMQ.Client` producer (simulating
   a non-BareWire upstream system) that publishes raw JSON with a `BW-MessageType` header so the
   BareWire dispatcher resolves the typed consumer. It declares the same exchange with identical
-  parameters to `DeclareTopology` (`type=topic`, `durable=false`, `autoDelete=false`) — any mismatch
+  parameters to `DeclareTopology` (`type=topic`, `durable=true`, `autoDelete=false`) — any mismatch
   between the two declarations causes the broker to reject the second one with `PRECONDITION_FAILED`.
 
 ## How to run

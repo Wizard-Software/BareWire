@@ -73,7 +73,7 @@ public sealed class RabbitMqTopologyTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.Direct, durable: false, autoDelete: true);
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: true);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: true);
         TopologyDeclaration topology = configurator.Build();
 
         // Act — should not throw when broker accepts both declarations
@@ -99,7 +99,7 @@ public sealed class RabbitMqTopologyTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.Direct, durable: false, autoDelete: true);
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchangeName, queueName, routingKey);
         TopologyDeclaration topology = configurator.Build();
 
@@ -125,7 +125,7 @@ public sealed class RabbitMqTopologyTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.Fanout, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchangeName, queueName, routingKey: string.Empty);
         TopologyDeclaration topology = configurator.Build();
 
@@ -154,7 +154,7 @@ public sealed class RabbitMqTopologyTests(AspireFixture fixture)
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(sourceExchange, ExchangeType.Topic, durable: false, autoDelete: false);
         configurator.DeclareExchange(destExchange, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         configurator.BindExchangeToExchange(sourceExchange, destExchange, routingKey: "#");
         configurator.BindExchangeToQueue(destExchange, queueName, routingKey: string.Empty);
         TopologyDeclaration topology = configurator.Build();
