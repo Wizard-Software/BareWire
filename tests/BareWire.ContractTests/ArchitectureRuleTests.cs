@@ -77,6 +77,13 @@ public sealed class ArchitectureRuleTests
             result.IsSuccessful.Should().BeTrue(
                 result.FailingTypeNames is { Count: > 0 } names ? names[0] : null);
         }
+
+        // Binary check: the compiled assembly must not reference any other BareWire assembly,
+        // including the Core assembly whose simple name is "BareWire" (no trailing dot).
+        var abstractionsReferences = assembly.GetReferencedAssemblies().Select(a => a.Name).ToArray();
+        abstractionsReferences.Should().NotContain(
+            name => name == "BareWire" || (name != null && name.StartsWith("BareWire.", StringComparison.Ordinal)),
+            "BareWire.Abstractions must stay dependency-free and never reference another BareWire assembly");
     }
 
     // -------------------------------------------------------------------------
@@ -863,6 +870,77 @@ public sealed class ArchitectureRuleTests
 
         assembly.GetReferencedAssemblies().Select(a => a.Name).Should().NotContain("BareWire.Testing",
             "{0} is production composition code and must never reference the test harness", assemblyName);
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 15: delayed redelivery layer boundaries — transports stay saga-free and the Core
+    // stays outbox-free (redelivery interval limits go through Abstractions only).
+    // -------------------------------------------------------------------------
+
+    /// <summary>Saga assemblies a transport must never reference.</summary>
+    private static readonly string[] SagaAssemblies =
+    [
+        "BareWire.Saga",
+        "BareWire.Saga.EntityFramework",
+        "BareWire.Saga.Redis",
+    ];
+
+    /// <summary>Outbox assemblies the Core must never reference.</summary>
+    private static readonly string[] OutboxAssemblies =
+    [
+        "BareWire.Outbox",
+        "BareWire.Outbox.EntityFramework",
+    ];
+
+    // Rule 15a: no transport may depend on the Saga layer (TTL + DLX redelivery helpers stay saga-free).
+    [Fact]
+    public void Transports_ShouldNotDependOn_Saga()
+    {
+        foreach (var transportName in AllTransports)
+        {
+            var transport = GetAssembly(transportName);
+
+            var result = Types.InAssembly(transport)
+                .ShouldNot()
+                .HaveDependencyOn("BareWire.Saga")
+                .GetResult();
+
+            result.IsSuccessful.Should().BeTrue(
+                result.FailingTypeNames is { Count: > 0 } names ? names[0] : null);
+
+            var referenced = transport.GetReferencedAssemblies().Select(a => a.Name).ToArray();
+
+            foreach (var saga in SagaAssemblies)
+            {
+                referenced.Should().NotContain(
+                    saga,
+                    "transport {0} must never reference the Saga layer ({1})",
+                    transportName,
+                    saga);
+            }
+        }
+    }
+
+    // Rule 15b: the Core must not depend on the Outbox layer (redelivery interval limits go through Abstractions).
+    [Fact]
+    public void Core_ShouldNotDependOn_Outbox()
+    {
+        var core = typeof(BareWire.ServiceCollectionExtensions).Assembly;
+
+        var result = Types.InAssembly(core)
+            .ShouldNot()
+            .HaveDependencyOn("BareWire.Outbox")
+            .GetResult();
+
+        result.IsSuccessful.Should().BeTrue(
+            result.FailingTypeNames is { Count: > 0 } names ? names[0] : null);
+
+        var referenced = core.GetReferencedAssemblies().Select(a => a.Name).ToArray();
+
+        foreach (var outbox in OutboxAssemblies)
+        {
+            referenced.Should().NotContain(outbox, "Core must never reference the Outbox layer ({0})", outbox);
+        }
     }
 
     // -------------------------------------------------------------------------

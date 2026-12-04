@@ -1,0 +1,38 @@
+namespace BareWire.Transport.RabbitMQ.Configuration
+{
+    public static class ConsumerConfiguratorTopologyExtensions
+    {
+        public static void DeclareTopology<TConsumer, TMessage>(this BareWire.Abstractions.Configuration.IConsumerConfigurator<TConsumer, TMessage> configurator, string exchange, string queue, string bindingKey, BareWire.Abstractions.ExchangeType exchangeType = 2, bool durable = true)
+            where TConsumer :  class, BareWire.Abstractions.IConsumer<TMessage>
+            where TMessage :  class { }
+    }
+}
+namespace BareWire.Transport.RabbitMQ
+{
+    public static class ServiceCollectionExtensions
+    {
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddBareWireRabbitMq(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, System.Action<BareWire.Abstractions.Configuration.IRabbitMqConfigurator> configure) { }
+    }
+}
+namespace BareWire.Transport.RabbitMQ.Topology
+{
+    public interface IDelayedRedeliveryTopologyConfigurator
+    {
+        BareWire.Transport.RabbitMQ.Topology.IDelayedRedeliveryTopologyConfigurator Intervals(params System.TimeSpan[] intervals);
+        BareWire.Transport.RabbitMQ.Topology.IDelayedRedeliveryTopologyConfigurator MaxLength(long messages);
+        BareWire.Transport.RabbitMQ.Topology.IDelayedRedeliveryTopologyConfigurator MaxLengthBytes(long bytes);
+        BareWire.Transport.RabbitMQ.Topology.IDelayedRedeliveryTopologyConfigurator Strategy(BareWire.Transport.RabbitMQ.Topology.RabbitMqDelayedRedeliveryStrategy strategy);
+    }
+    public enum RabbitMqDelayedRedeliveryStrategy
+    {
+        TtlDeadLetterCascade = 0,
+        [System.Diagnostics.CodeAnalysis.Experimental("BWEXP0043", UrlFormat="https://barewire.wizardsoftware.pl/articles/experimental-diagnostics.html#{0}")]
+        NativeDeliveryTime = 1,
+    }
+    public static class RabbitMqDelayedRedeliveryTopologyExtensions
+    {
+        public static void DeclareDelayedRedelivery(this BareWire.Abstractions.Topology.ITopologyConfigurator topology, string endpointQueue, System.Action<BareWire.Transport.RabbitMQ.Topology.IDelayedRedeliveryTopologyConfigurator> configure) { }
+        public static void DeclareDelayedRedelivery(this BareWire.Abstractions.Topology.ITopologyConfigurator topology, string endpointQueue, params System.TimeSpan[] intervals) { }
+        public static void DeclareDelayedRedelivery(this BareWire.Abstractions.Topology.ITopologyConfigurator topology, string endpointQueue, BareWire.Transport.RabbitMQ.Topology.RabbitMqDelayedRedeliveryStrategy strategy, params System.TimeSpan[] intervals) { }
+    }
+}
