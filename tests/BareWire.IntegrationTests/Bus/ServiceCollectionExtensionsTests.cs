@@ -205,14 +205,13 @@ public sealed class ServiceCollectionExtensionsTests
     [Fact]
     public async Task AddBareWire_ValidationError_ThrowsOnStart()
     {
-        // Arrange — configure WITHOUT a transport so validation fails.
+        // Arrange — register no ITransportAdapter so validation fails: transport presence is
+        // determined by whether an adapter resolves from the container.
         ServiceCollection services = new();
 
         IMessageSerializer fakeSerializer = CreateFakeSerializer();
-        ITransportAdapter fakeTransport = CreateFakeTransport();
         IMessageDeserializer fakeDeserializer = Substitute.For<IMessageDeserializer>();
 
-        services.AddSingleton(fakeTransport);
         services.AddSingleton(fakeSerializer);
         services.AddSingleton(fakeDeserializer);
         services.AddLogging();
