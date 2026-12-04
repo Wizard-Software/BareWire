@@ -383,6 +383,16 @@ internal sealed class RabbitMqConsumer : AsyncDefaultBasicConsumer
         headers["BW-Exchange"] = exchange;
         headers["BW-ConsumerChannelId"] = _consumerChannelId;
 
+        // The broker's redelivered flag is exposed as an internal header; the core runner turns it into a message
+        // item. The flag is set by the broker: a publisher cannot set it, but a requeue or channel close by a user
+        // with read permission on the queue can trigger it, so its effect is bounded by the deferral limit.
+        // No else branch: the mapper drops BW-Redelivered from the wire (any letter case) and the configurator
+        // rejects every mapping that names it, so the key cannot be present here on a first delivery.
+        if (redelivered)
+        {
+            headers[RabbitMqHeaderMapper.RedeliveredHeaderName] = RabbitMqHeaderMapper.RedeliveredHeaderValue;
+        }
+
         string messageId = headers.TryGetValue("message-id", out string? mappedId) && !string.IsNullOrEmpty(mappedId)
             ? mappedId
             : Guid.NewGuid().ToString();

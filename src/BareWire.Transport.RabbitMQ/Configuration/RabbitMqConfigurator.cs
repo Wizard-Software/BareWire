@@ -4,6 +4,7 @@ using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Headers;
 using BareWire.Abstractions.Topology;
 using BareWire.Transport.RabbitMQ.Internal;
+using BareWire.Transport.RabbitMQ.Topology;
 
 namespace BareWire.Transport.RabbitMQ.Configuration;
 
@@ -12,6 +13,7 @@ internal sealed class RabbitMqConfigurator : IRabbitMqConfigurator
     private string? _hostUri;
     private string? _defaultExchange;
     private bool _guaranteedRouting;
+    private TimeSpan? _delayedRedeliveryConfirmTimeout;
     private RabbitMqHostConfigurator? _hostConfigurator;
     private RabbitMqTopologyConfigurator? _topologyConfigurator;
     private RabbitMqHeaderMappingConfigurator? _headerMappingConfigurator;
@@ -40,6 +42,12 @@ internal sealed class RabbitMqConfigurator : IRabbitMqConfigurator
     }
 
     public void GuaranteedRouting() => _guaranteedRouting = true;
+
+    public void DelayedRedeliveryConfirmTimeout(TimeSpan timeout)
+    {
+        RabbitMqTransportOptions.ValidateDelayedRedeliveryConfirmTimeout(timeout);
+        _delayedRedeliveryConfirmTimeout = timeout;
+    }
 
     public void ConfigureTopology(Action<ITopologyConfigurator> configure)
     {
@@ -133,6 +141,11 @@ internal sealed class RabbitMqConfigurator : IRabbitMqConfigurator
 
         options.GuaranteedRouting = _guaranteedRouting;
 
+        if (_delayedRedeliveryConfirmTimeout is { } confirmTimeout)
+        {
+            options.DelayedRedeliveryConfirmTimeout = confirmTimeout;
+        }
+
         if (_hostConfigurator is not null)
         {
             if (_hostConfigurator.UsernameValue is not null)
@@ -203,6 +216,11 @@ internal sealed class RabbitMqConfigurator : IRabbitMqConfigurator
         {
             options.Topology = MergeConsumerTopology(options.Topology, consumerTopologyFragments);
         }
+
+        // Defensive copy of the delayed-redelivery declarations, then keep the level queue names private to the
+        // transport. Runs last, so it sees the fully merged topology.
+        options.DelayedRedeliveryDeclarations = _topologyConfigurator?.DelayedRedeliveryDeclarations.ToArray() ?? [];
+        DelayedRedeliveryNameGuard.Validate(options.EndpointConfigurations, options.Topology, options.DelayedRedeliveryDeclarations);
 
         return options;
     }
@@ -414,17 +432,19 @@ internal sealed class RabbitMqConfigurator : IRabbitMqConfigurator
         {
             throw new BareWireConfigurationException(
                 optionName: "Host",
-                optionValue: uri,
+                optionValue: null,
                 expectedValue: "The URI must use the amqp:// or amqps:// scheme " +
-                               "(e.g. amqp://guest:guest@localhost:5672/).");
+                               "(e.g. amqp://guest:guest@localhost:5672/)." +
+                               " The supplied URI is not echoed because it may contain credentials.");
         }
 
         if (string.IsNullOrEmpty(parsed.Host))
         {
             throw new BareWireConfigurationException(
                 optionName: "Host",
-                optionValue: uri,
-                expectedValue: "The URI must contain a non-empty host name.");
+                optionValue: null,
+                expectedValue: "The URI must contain a non-empty host name." +
+                               " The supplied URI is not echoed because it may contain credentials.");
         }
     }
 }

@@ -1,3 +1,4 @@
+using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Headers;
 using BareWire.Abstractions.Topology;
 
@@ -115,6 +116,14 @@ public interface IRabbitMqConfigurator
     /// </para>
     /// </remarks>
     void GuaranteedRouting();
+
+    /// <summary>
+    /// Sets how long the transport waits for the broker to confirm a message it republishes for delayed
+    /// redelivery. Defaults to 5 seconds. The allowed range is greater than zero and at most 60 seconds.
+    /// </summary>
+    /// <param name="timeout">The confirmation timeout, in the range (0, 60 s].</param>
+    /// <exception cref="BareWireConfigurationException"><paramref name="timeout"/> is not in the range (0, 60 s].</exception>
+    void DelayedRedeliveryConfirmTimeout(TimeSpan timeout);
 
     /// <summary>
     /// Configures the mapping between BareWire canonical header names and RabbitMQ

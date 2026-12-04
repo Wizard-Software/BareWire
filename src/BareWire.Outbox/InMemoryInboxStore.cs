@@ -10,7 +10,7 @@ internal sealed class InMemoryInboxStore : IInboxStore
 
     private readonly ConcurrentDictionary<LockKey, LockState> _locks = new();
 
-    public ValueTask<bool> TryLockAsync(
+    public ValueTask<InboxLockResult> TryLockAsync(
         Guid messageId,
         string consumerType,
         TimeSpan lockTimeout,
@@ -20,29 +20,41 @@ internal sealed class InMemoryInboxStore : IInboxStore
         cancellationToken.ThrowIfCancellationRequested();
 
         var key = new LockKey(messageId, consumerType);
-        DateTimeOffset expiry = DateTimeOffset.UtcNow + lockTimeout;
 
-        // If no entry exists, insert and acquire the lock.
-        if (_locks.TryAdd(key, new LockState(expiry, Processed: false)))
-        {
-            return ValueTask.FromResult(true);
-        }
+        // One clock read: the same instant defines both the expiry boundary and the new expiry.
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset expiry = now + lockTimeout;
 
-        // Entry exists — check if the existing lock has expired and was not already processed.
-        if (_locks.TryGetValue(key, out LockState existingState)
-            && existingState.ExpiresAt <= DateTimeOffset.UtcNow
-            && !existingState.Processed)
+        // Compare-and-swap loop: every failed TryUpdate means another thread changed the entry,
+        // so the loop makes progress and re-classifies against the new state.
+        for (;;)
         {
-            // Expired and unprocessed lock: replace it with a fresh one.
-            // Use TryUpdate to avoid a race where another thread just refreshed it.
+            if (_locks.TryAdd(key, new LockState(expiry, Processed: false)))
+            {
+                return ValueTask.FromResult(InboxLockResult.Acquired);
+            }
+
+            if (!_locks.TryGetValue(key, out LockState existingState))
+            {
+                continue; // Removed concurrently (cleanup) — retry the insert.
+            }
+
+            if (existingState.Processed)
+            {
+                return ValueTask.FromResult(InboxLockResult.Processed);
+            }
+
+            if (existingState.ExpiresAt > now)
+            {
+                return ValueTask.FromResult(InboxLockResult.ActiveClaim);
+            }
+
+            // Expired and unprocessed: replace with a fresh claim; TryUpdate guards against a racing refresh.
             if (_locks.TryUpdate(key, new LockState(expiry, Processed: false), existingState))
             {
-                return ValueTask.FromResult(true);
+                return ValueTask.FromResult(InboxLockResult.Acquired);
             }
         }
-
-        // Active lock held by another processing attempt — this is a duplicate.
-        return ValueTask.FromResult(false);
     }
 
     public ValueTask MarkProcessedAsync(

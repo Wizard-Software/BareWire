@@ -133,6 +133,9 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<ILogger<InboxFilter>>(),
             sp.GetRequiredService<InboxDiagnostics>()));
 
+        // One warning gate per container so the empty-message-id warning is logged once per endpoint.
+        services.TryAddSingleton<EmptyMessageIdWarningGate>();
+
         // Register the transactional middleware as scoped (depends on OutboxDbContext + EfCoreInboxStore).
         services.AddScoped<IMessageMiddleware>(sp => new TransactionalOutboxMiddleware(
             sp.GetRequiredService<OutboxDbContext>(),
@@ -140,7 +143,8 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<InboxFilter>(),
             sp.GetRequiredService<ILogger<TransactionalOutboxMiddleware>>(),
             sp.GetRequiredService<OutboxTransactionMode>(),
-            sp.GetRequiredService<OutboxOptions>()));
+            sp.GetRequiredService<OutboxOptions>(),
+            sp.GetRequiredService<EmptyMessageIdWarningGate>()));
 
         // Route messages published from a consumer (ConsumeContext, injected IBus, sagas) into the active
         // transactional outbox buffer. Replace (not TryAdd) so an interceptor the user registered earlier
@@ -164,6 +168,12 @@ public static class ServiceCollectionExtensions
         }
 
         services.AddSingleton(options);
+
+        // The inbox constrains delayed redelivery intervals; Core validates every registered constraint at bus
+        // start. AddSingleton (not TryAdd) — other packages, such as transports, may register constraints under the
+        // same service type and each one must reach the validator.
+        services.AddSingleton<IDelayedRedeliveryIntervalConstraint>(
+            new InboxDelayedRedeliveryIntervalConstraint(options));
 
         // Hosted-service registration order is load-bearing: IHostedService.StartAsync runs sequentially
         // in registration order, each awaited before the next starts. The dispatcher gates its first

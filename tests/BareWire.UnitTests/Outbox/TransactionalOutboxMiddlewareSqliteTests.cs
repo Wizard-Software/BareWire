@@ -327,7 +327,7 @@ public sealed class TransactionalOutboxMiddlewareSqliteTests : IAsyncLifetime
 
     private sealed class ThrowingMarkProcessedInboxStore(IInboxStore inner) : IInboxStore
     {
-        public ValueTask<bool> TryLockAsync(
+        public ValueTask<InboxLockResult> TryLockAsync(
             Guid messageId, string consumerType, TimeSpan lockTimeout, CancellationToken cancellationToken = default)
             => inner.TryLockAsync(messageId, consumerType, lockTimeout, cancellationToken);
 

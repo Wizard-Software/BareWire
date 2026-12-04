@@ -128,7 +128,7 @@ public abstract class TransportSemanticParityTests
         ParitySetup setup = new(new TopologyDeclaration
         {
             Exchanges = [new ExchangeDeclaration(ex, ExchangeType.Direct, Durable: false)],
-            Queues = [new QueueDeclaration(queueA, Durable: false), new QueueDeclaration(queueB, Durable: false)],
+            Queues = [new QueueDeclaration(queueA, Durable: true), new QueueDeclaration(queueB, Durable: true)],
             ExchangeQueueBindings =
             [
                 new ExchangeQueueBinding(ex, queueA, "a"),
@@ -167,7 +167,7 @@ public abstract class TransportSemanticParityTests
         ParitySetup setup = new(new TopologyDeclaration
         {
             Exchanges = [new ExchangeDeclaration(ex, ExchangeType.Fanout, Durable: false)],
-            Queues = [new QueueDeclaration(q1, Durable: false), new QueueDeclaration(q2, Durable: false)],
+            Queues = [new QueueDeclaration(q1, Durable: true), new QueueDeclaration(q2, Durable: true)],
             ExchangeQueueBindings =
             [
                 new ExchangeQueueBinding(ex, q1, string.Empty),
@@ -204,7 +204,7 @@ public abstract class TransportSemanticParityTests
         ParitySetup setup = new(new TopologyDeclaration
         {
             Exchanges = [new ExchangeDeclaration(ex, ExchangeType.Topic, Durable: false)],
-            Queues = [new QueueDeclaration(q, Durable: false)],
+            Queues = [new QueueDeclaration(q, Durable: true)],
             ExchangeQueueBindings = [new ExchangeQueueBinding(ex, q, "order.*")],
         });
 
@@ -242,7 +242,7 @@ public abstract class TransportSemanticParityTests
         ParitySetup setup = new(new TopologyDeclaration
         {
             Exchanges = [new ExchangeDeclaration(ex, ExchangeType.Topic, Durable: false)],
-            Queues = [new QueueDeclaration(q, Durable: false)],
+            Queues = [new QueueDeclaration(q, Durable: true)],
             ExchangeQueueBindings = [new ExchangeQueueBinding(ex, q, "order.#")],
         });
 
@@ -285,7 +285,7 @@ public abstract class TransportSemanticParityTests
                 new ExchangeDeclaration(source, ExchangeType.Direct, Durable: false),
                 new ExchangeDeclaration(destination, ExchangeType.Fanout, Durable: false),
             ],
-            Queues = [new QueueDeclaration(q, Durable: false)],
+            Queues = [new QueueDeclaration(q, Durable: true)],
             ExchangeExchangeBindings = [new ExchangeExchangeBinding(source, destination, routingKey)],
             ExchangeQueueBindings = [new ExchangeQueueBinding(destination, q, string.Empty)],
         });
@@ -310,7 +310,7 @@ public abstract class TransportSemanticParityTests
         using CancellationTokenSource cts = new(TestTimeout);
         string q = Name("q");
 
-        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: false)] });
+        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: true)] });
 
         ITransportAdapter adapter = await CreateAdapterAsync(setup, cts.Token);
         await using var _ = (IAsyncDisposable)adapter;
@@ -332,7 +332,7 @@ public abstract class TransportSemanticParityTests
         using CancellationTokenSource cts = new(TestTimeout);
         string q = Name("q");
 
-        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: false)] });
+        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: true)] });
 
         ITransportAdapter adapter = await CreateAdapterAsync(setup, cts.Token);
         await using var _ = (IAsyncDisposable)adapter;
@@ -378,11 +378,11 @@ public abstract class TransportSemanticParityTests
             Exchanges = [new ExchangeDeclaration(dlx, ExchangeType.Fanout, Durable: false)],
             Queues =
             [
-                new QueueDeclaration(src, Durable: false, Arguments: new Dictionary<string, object>
+                new QueueDeclaration(src, Durable: true, Arguments: new Dictionary<string, object>
                 {
                     ["x-dead-letter-exchange"] = dlx,
                 }),
-                new QueueDeclaration(dlq, Durable: false),
+                new QueueDeclaration(dlq, Durable: true),
             ],
             ExchangeQueueBindings = [new ExchangeQueueBinding(dlx, dlq, string.Empty)],
         });
@@ -415,7 +415,7 @@ public abstract class TransportSemanticParityTests
         using CancellationTokenSource cts = new(TestTimeout);
         string q = Name("q");
 
-        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: false)] });
+        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: true)] });
 
         ITransportAdapter adapter = await CreateAdapterAsync(setup, cts.Token);
         await using var _ = (IAsyncDisposable)adapter;
@@ -439,7 +439,7 @@ public abstract class TransportSemanticParityTests
         using CancellationTokenSource cts = new(TestTimeout);
         string q = Name("q");
 
-        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: false)] });
+        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: true)] });
 
         ITransportAdapter adapter = await CreateAdapterAsync(setup, cts.Token);
         await using var _ = (IAsyncDisposable)adapter;
@@ -470,7 +470,7 @@ public abstract class TransportSemanticParityTests
         string q = Name("q");
         TimeSpan delay = TimeSpan.FromMilliseconds(200);
 
-        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: false)] })
+        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: true)] })
         {
             Defer = new ParityDefer(q, delay),
         };
@@ -523,7 +523,7 @@ public abstract class TransportSemanticParityTests
         ParitySetup setup = new(new TopologyDeclaration
         {
             Exchanges = [new ExchangeDeclaration(ex, ExchangeType.Direct, Durable: false)],
-            Queues = [new QueueDeclaration(q, Durable: false)],
+            Queues = [new QueueDeclaration(q, Durable: true)],
             ExchangeQueueBindings = [new ExchangeQueueBinding(ex, q, boundKey)],
         })
         {
@@ -562,7 +562,7 @@ public abstract class TransportSemanticParityTests
         ParitySetup setup = new(new TopologyDeclaration
         {
             Exchanges = [new ExchangeDeclaration(fanoutEx, ExchangeType.Fanout, Durable: false)],
-            Queues = [new QueueDeclaration(full, Durable: false), new QueueDeclaration(roomy, Durable: false)],
+            Queues = [new QueueDeclaration(full, Durable: true), new QueueDeclaration(roomy, Durable: true)],
             ExchangeQueueBindings =
             [
                 new ExchangeQueueBinding(fanoutEx, full, string.Empty),
@@ -622,7 +622,7 @@ public abstract class TransportSemanticParityTests
         ParitySetup setup = new(new TopologyDeclaration
         {
             Exchanges = [new ExchangeDeclaration(ex, ExchangeType.Direct, Durable: false)],
-            Queues = [new QueueDeclaration(q, Durable: false)],
+            Queues = [new QueueDeclaration(q, Durable: true)],
             ExchangeQueueBindings = [new ExchangeQueueBinding(ex, q, routingKey)],
         });
 
@@ -700,16 +700,16 @@ public abstract class TransportSemanticParityTests
             ],
             Queues =
             [
-                new QueueDeclaration(src, Durable: false, Arguments: new Dictionary<string, object>
+                new QueueDeclaration(src, Durable: true, Arguments: new Dictionary<string, object>
                 {
                     ["x-dead-letter-exchange"] = dlx,
                 }),
-                new QueueDeclaration(dlq, Durable: false, Arguments: new Dictionary<string, object>
+                new QueueDeclaration(dlq, Durable: true, Arguments: new Dictionary<string, object>
                 {
                     ["x-dead-letter-exchange"] = overflowDlx,
                     ["x-max-length"] = 1,
                 }),
-                new QueueDeclaration(overflow, Durable: false),
+                new QueueDeclaration(overflow, Durable: true),
             ],
             ExchangeQueueBindings =
             [
@@ -754,7 +754,7 @@ public abstract class TransportSemanticParityTests
 
         using CancellationTokenSource cts = new(TestTimeout);
         string q = Name("q");
-        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: false)] })
+        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: true)] })
         {
             MaxRedeliveries = 3,
         };
@@ -794,11 +794,11 @@ public abstract class TransportSemanticParityTests
             Exchanges = [new ExchangeDeclaration(dlx, ExchangeType.Fanout, Durable: false)],
             Queues =
             [
-                new QueueDeclaration(src, Durable: false, Arguments: new Dictionary<string, object>
+                new QueueDeclaration(src, Durable: true, Arguments: new Dictionary<string, object>
                 {
                     ["x-dead-letter-exchange"] = dlx,
                 }),
-                new QueueDeclaration(dlq, Durable: false),
+                new QueueDeclaration(dlq, Durable: true),
             ],
             ExchangeQueueBindings = [new ExchangeQueueBinding(dlx, dlq, string.Empty)],
         })
@@ -846,7 +846,7 @@ public abstract class TransportSemanticParityTests
 
         using CancellationTokenSource cts = new(TestTimeout);
         string q = Name("q");
-        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: false)] });
+        ParitySetup setup = new(new TopologyDeclaration { Queues = [new QueueDeclaration(q, Durable: true)] });
 
         ITransportAdapter adapter = await CreateAdapterAsync(setup, cts.Token);
         await using var _ = (IAsyncDisposable)adapter;
@@ -874,7 +874,7 @@ public abstract class TransportSemanticParityTests
         string newQueue = Name("new");
         ParitySetup setup = new(new TopologyDeclaration
         {
-            Queues = [new QueueDeclaration(initialQueue, Durable: false)],
+            Queues = [new QueueDeclaration(initialQueue, Durable: true)],
         });
 
         ITransportAdapter adapter = await CreateAdapterAsync(setup, cts.Token);
@@ -882,7 +882,7 @@ public abstract class TransportSemanticParityTests
 
         TopologyDeclaration expanded = setup.Topology with
         {
-            Queues = [.. setup.Topology.Queues, new QueueDeclaration(newQueue, Durable: false)],
+            Queues = [.. setup.Topology.Queues, new QueueDeclaration(newQueue, Durable: true)],
         };
         await adapter.DeployTopologyAsync(expanded, cts.Token);
 
@@ -909,7 +909,7 @@ public abstract class TransportSemanticParityTests
             Exchanges = [new ExchangeDeclaration(headersExchange, ExchangeType.Headers, Durable: false)],
             Queues =
             [
-                new QueueDeclaration(boundedQueue, Durable: false, Arguments: new Dictionary<string, object>
+                new QueueDeclaration(boundedQueue, Durable: true, Arguments: new Dictionary<string, object>
                 {
                     ["x-message-ttl"] = 60_000,
                     ["x-max-length"] = 100,

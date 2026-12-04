@@ -22,6 +22,7 @@
     <Project Path="samples/BareWire.Samples.ConsumerRoutingKeys/BareWire.Samples.ConsumerRoutingKeys.csproj" />
     <Project Path="samples/BareWire.Samples.ConsumerDefinitionShowcase/BareWire.Samples.ConsumerDefinitionShowcase.csproj" />
     <Project Path="samples/BareWire.Samples.InMemoryModularMonolith/BareWire.Samples.InMemoryModularMonolith.csproj" />
+    <Project Path="samples/BareWire.Samples.DelayedRedelivery/BareWire.Samples.DelayedRedelivery.csproj" />
   </Folder>
   <Folder Name="/src/">
     <Project Path="src/BareWire.Analyzers/BareWire.Analyzers.csproj" />

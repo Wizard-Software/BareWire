@@ -63,6 +63,20 @@ internal sealed class RabbitMqEndpointConfiguration : IReceiveEndpointConfigurat
     public TimeSpan RetryInterval { get; set; } = TimeSpan.Zero;
 
     /// <summary>
+    /// The deferred delayed redelivery configuration captured by <see cref="UseDelayedRedelivery"/>, or
+    /// <see langword="null"/> when the endpoint did not opt in. Flows unchanged into
+    /// <see cref="EndpointBinding.ConfigureDelayedRedelivery"/>.
+    /// </summary>
+    internal Action<IDelayedRedeliveryConfigurator>? ConfigureDelayedRedelivery { get; private set; }
+
+    /// <inheritdoc />
+    public void UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        ConfigureDelayedRedelivery = configure;
+    }
+
+    /// <summary>
     /// The open generic definition of the parameterless <see cref="Consumer{TConsumer, TMessage}()"/>
     /// overload, cached once and closed via <see cref="MethodInfo.MakeGenericMethod"/> at startup by the
     /// single-<see cref="IConsumer{T}"/> sugar overload — never per message.

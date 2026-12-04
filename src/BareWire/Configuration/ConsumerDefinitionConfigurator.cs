@@ -66,7 +66,8 @@ internal sealed class ConsumerDefinitionConfigurator<TConsumer> : IConsumerConfi
     /// are OR-combined, <see cref="ConsumerRegistration.ConfigureRetry"/> is replaced when this definition
     /// composed a retry policy (via <see cref="Retry"/>) and otherwise preserved, and every other field
     /// (<see cref="ConsumerRegistration.MessageType"/>, <see cref="ConsumerRegistration.PrefetchCount"/>,
-    /// <see cref="ConsumerRegistration.ConcurrentMessageLimit"/>) is preserved unchanged.
+    /// <see cref="ConsumerRegistration.ConcurrentMessageLimit"/> and
+    /// <see cref="ConsumerRegistration.ConfigureDelayedRedelivery"/>) is preserved unchanged.
     /// </summary>
     /// <param name="existing">The registration to merge this definition's settings into.</param>
     /// <returns>A new <see cref="ConsumerRegistration"/> carrying the merged settings.</returns>

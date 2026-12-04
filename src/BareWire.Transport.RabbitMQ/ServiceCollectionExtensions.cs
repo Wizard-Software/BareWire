@@ -128,6 +128,7 @@ public static class ServiceCollectionExtensions
                 SagaTypes = e.SagaTypes,
                 RetryCount = e.RetryCount,
                 RetryInterval = e.RetryInterval,
+                ConfigureDelayedRedelivery = e.ConfigureDelayedRedelivery,
                 DeadLetterExchange = options.Topology?.Queues
                     .FirstOrDefault(q => q.Name == e.QueueName)
                     ?.Arguments?.TryGetValue("x-dead-letter-exchange", out object? dlxObj) == true

@@ -257,7 +257,7 @@ public sealed class RabbitMqThroughputFloorTests(AspireFixture fixture)
 
         // Topologia: prosta kolejka bez dodatkowych argumentów.
         var configurator = new RabbitMqTopologyConfigurator();
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         await publishAdapter.DeployTopologyAsync(configurator.Build(), ct);
 
         // Ustanów połączenie konsumenckie PRZED startem Stopwatch (PERF-1: warmup połączenia).
@@ -324,7 +324,7 @@ public sealed class RabbitMqThroughputFloorTests(AspireFixture fixture)
 
         // Topologia: kolejka SAC (x-single-active-consumer = true).
         var configurator = new RabbitMqTopologyConfigurator();
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false,
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false,
             configure: q => q.SingleActiveConsumer());
         await publishAdapter.DeployTopologyAsync(configurator.Build(), ct);
 
@@ -401,7 +401,7 @@ public sealed class RabbitMqThroughputFloorTests(AspireFixture fixture)
 
         for (int i = 0; i < keyCardinality; i++)
         {
-            configurator.DeclareQueue(queues[i], durable: false, autoDelete: false);
+            configurator.DeclareQueue(queues[i], durable: true, autoDelete: false);
             // Binding routingKey = waga kolejki (integer string) — konwencja pluginu consistent-hash.
             configurator.BindExchangeToQueue(exchangeName, queues[i], routingKey: "1");
         }

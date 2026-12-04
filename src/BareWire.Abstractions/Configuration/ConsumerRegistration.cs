@@ -72,4 +72,18 @@ public sealed record ConsumerRegistration(
     bool UseMassTransitEnvelope = false,
     Action<IRetryConfigurator>? ConfigureRetry = null,
     int? PrefetchCount = null,
-    int? ConcurrentMessageLimit = null);
+    int? ConcurrentMessageLimit = null)
+{
+    /// <summary>
+    /// Gets the optional, default-off (<see langword="null"/>) deferred configuration of this registration's
+    /// delayed redelivery (second-level retry), expressed as an <see cref="Action{T}"/> over the public
+    /// <see cref="IDelayedRedeliveryConfigurator"/> fluent contract. The delegate carries app-developer
+    /// configuration captured once at endpoint setup; the core materializes it at startup. A
+    /// <see langword="null"/> value means this registration has no override of its own. The override is
+    /// applied only when this registration is the single consumer of its endpoint; on any other endpoint it
+    /// is not applied and start-up validation rejects it. Declared as an init-only property rather than a
+    /// positional parameter, so the constructor and <c>Deconstruct</c> signatures are unchanged. Like
+    /// <see cref="ConfigureRetry"/>, it takes part in record equality by delegate reference.
+    /// </summary>
+    public Action<IDelayedRedeliveryConfigurator>? ConfigureDelayedRedelivery { get; init; }
+}

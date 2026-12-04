@@ -47,6 +47,7 @@ internal sealed partial class PoisonContract
     private readonly int _maxDeliveryAttempts;
     private readonly IDurableParkSettlement? _durablePark;
     private readonly string? _deadLetterExchange;
+    private readonly bool _hasDeadLetterExchange;
     private readonly string _deadLetterRoutingKey; // never null: falls back to endpointName
     private readonly string _endpointName;
     private readonly int _parkRetryCount;      // >= 1
@@ -66,6 +67,7 @@ internal sealed partial class PoisonContract
         _maxDeliveryAttempts = binding.Ordering?.MaxDeliveryAttempts ?? 0;
         _durablePark = adapter as IDurableParkSettlement;
         _deadLetterExchange = binding.DeadLetterExchange;
+        _hasDeadLetterExchange = binding.HasDeadLetterExchange;
         // Routing key: use the configured DLX routing key if set; otherwise fall back to the
         // queue name (matches RabbitMQ DLX default semantics: original routing key preserved).
         _deadLetterRoutingKey = binding.DeadLetterRoutingKey ?? binding.EndpointName;
@@ -149,6 +151,28 @@ internal sealed partial class PoisonContract
     }
 
     /// <summary>
+    /// Read-only query: would a <see cref="SettlementAction.Nack"/> of the message with the given identifier park the
+    /// head, as <see cref="HandleOutcomeAsync"/> would decide? Mirrors its counting without touching any state, so it
+    /// can be asked before the outcome is known. Always <see langword="false"/> when the contract is disabled or the
+    /// identifier is empty (an untracked head is never parked).
+    /// </summary>
+    /// <param name="messageId">The raw message identifier of the head; may be <see langword="null"/> or empty.</param>
+    /// <returns><see langword="true"/> when the next Nack of this head reaches the parking threshold.</returns>
+    internal bool WouldParkOnNack(string? messageId)
+    {
+        if (_maxDeliveryAttempts == 0 || string.IsNullOrEmpty(messageId))
+        {
+            return false;
+        }
+
+        int attempts = string.Equals(messageId, _currentHeadMessageId, StringComparison.Ordinal)
+            ? _currentHeadAttempts + 1
+            : 1;
+
+        return attempts >= _maxDeliveryAttempts;
+    }
+
+    /// <summary>
     /// Attempts to durably park the head message. Returns <see langword="true"/> when the head
     /// is permanently resolved (lane may advance); <see langword="false"/> when C3 prevents
     /// release (lane must NOT advance).
@@ -162,7 +186,7 @@ internal sealed partial class PoisonContract
         string token = OrderingKeyDiagnostics.ToOpaqueToken(message.MessageId);
 
         // Branch 1: transport supports durable park AND DLX is configured.
-        if (_durablePark is not null && !string.IsNullOrEmpty(_deadLetterExchange))
+        if (_durablePark is not null && _hasDeadLetterExchange)
         {
             return await ParkDurablyAsync(message, token, cancellationToken).ConfigureAwait(false);
         }
@@ -173,7 +197,7 @@ internal sealed partial class PoisonContract
         // transport. Without it, the message is routed via x-dead-letter-exchange by the broker on
         // NACK, but this code does not wait for a publisher-confirm before releasing the lane.
         // Documented as option (b) from R8.3.
-        if (!string.IsNullOrEmpty(_deadLetterExchange))
+        if (_hasDeadLetterExchange)
         {
             await SettleAndForgetAsync(adapter, SettlementAction.Nack, message, settlementToken)
                 .ConfigureAwait(false);

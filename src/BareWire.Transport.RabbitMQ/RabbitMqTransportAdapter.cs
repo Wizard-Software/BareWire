@@ -16,7 +16,8 @@ using BwExchangeType = BareWire.Abstractions.ExchangeType;
 namespace BareWire.Transport.RabbitMQ;
 
 internal sealed partial class RabbitMqTransportAdapter
-    : ITransportAdapter, IConsumerChannelManager, IDurableParkSettlement, ITransportHealthSource, IAsyncDisposable
+    : ITransportAdapter, IConsumerChannelManager, IDurableParkSettlement, ITransportHealthSource,
+      IDelayedRedeliveryTransport, IAsyncDisposable
 {
     private readonly RabbitMqTransportOptions _options;
     private readonly TimeProvider _timeProvider;
@@ -101,6 +102,14 @@ internal sealed partial class RabbitMqTransportAdapter
         _onRecoveredAfterOverdue = (consumer, waited) =>
             LogConsumerRecoveredAfterOverdue(consumer.EndpointName, (long)waited.TotalSeconds);
 
+        // The set reaches the factory through an intermediate delegate, so a test may replace the seam later.
+        CreateDelayedRedeliveryChannel = CreateDefaultDelayedRedeliveryChannelAsync;
+        _timeoutPool = new TimeoutCancellationPool(_timeProvider);
+        _delayedRedeliveryChannels = new DelayedRedeliveryChannelSet(
+            ct => CreateDelayedRedeliveryChannel(ct),
+            CloseDetachedDelayedRedeliveryChannel,
+            ConsecutiveTimeoutsBeforeReplace);
+
         LogPublishRoutingDivergences();
     }
 
@@ -129,7 +138,8 @@ internal sealed partial class RabbitMqTransportAdapter
     public TransportCapabilities Capabilities =>
         TransportCapabilities.PublisherConfirms |
         TransportCapabilities.DlqNative |
-        TransportCapabilities.FlowControl;
+        TransportCapabilities.FlowControl |
+        TransportCapabilities.DelayedRedelivery;
 
     /// <remarks>
     /// Assumes a single-writer caller (the bus publisher loop): batches are not sent concurrently.
@@ -143,147 +153,226 @@ internal sealed partial class RabbitMqTransportAdapter
         ArgumentNullException.ThrowIfNull(messages);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        try
-        {
-            await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException and not ObjectDisposedException)
-        {
-            throw new BareWireTransportException(
-                message: "Failed to establish connection before sending batch.",
-                transportName: TransportName,
-                endpointAddress: null,
-                innerException: ex);
-        }
-
-        var channelOptions = new CreateChannelOptions(
-            publisherConfirmationsEnabled: true,
-            publisherConfirmationTrackingEnabled: true);
-
-        IChannel channel = await _connection!
-            .CreateChannelAsync(channelOptions, cancellationToken)
-            .ConfigureAwait(false);
-
         var results = new SendResult[messages.Count];
-
-        // Memoize the mapping epoch keyed on the topology reference.
-        // ReferenceEquals is O(1) — recompute only when _options.Topology is reassigned.
-        // The pre-boxed object reference is reused for every message in the batch → zero
-        // per-message boxing allocation (the box is created once per topology change).
-        if (!ReferenceEquals(_cachedEpochTopology, _options.Topology))
-        {
-            _cachedEpochTopology = _options.Topology;
-            _cachedEpoch = MappingEpochCalculator.Compute(_options.Topology);
-            _cachedEpochBoxed = _cachedEpoch is { } e ? (object)e : null;
-        }
 
         // Opt-in guaranteed-routing: publish mandatory so the broker returns (rather than silently
         // drops) an unroutable message. Read once per batch (PERF) — the publish loop is single-writer.
         bool mandatory = _options.GuaranteedRouting;
 
-        try
+        // Index of the first message that has no result yet. A batch interrupted by a broker block resumes here
+        // on a fresh channel, so messages that were already confirmed are not published again.
+        int next = 0;
+
+        while (true)
         {
-            for (int i = 0; i < messages.Count; i++)
-            {
-                OutboundMessage outbound = messages[i];
-
-                bool hasExchangeHeader = outbound.Headers.TryGetValue("BW-Exchange", out string? headerExchange);
-                string exchange = hasExchangeHeader
-                    ? headerExchange!
-                    : _options.DefaultExchange;
-
-                // Fail-fast: throw only when the caller did NOT supply a BW-Exchange header AND no
-                // DefaultExchange is configured. If the header is present (even as ""), honour it —
-                // BareWireSendEndpoint uses BW-Exchange="" for the queue: scheme (AMQP default exchange).
-                if (!hasExchangeHeader && string.IsNullOrEmpty(_options.DefaultExchange))
-                {
-                    throw new BareWireConfigurationException(
-                        optionName: "Exchange",
-                        optionValue: exchange,
-                        expectedValue: "No exchange resolved for the outbound message. " +
-                                       "Configure a DefaultExchange, call MapExchange<T>(), " +
-                                       "or pass the BW-Exchange header on each publish call per ADR-002.");
-                }
-
-                ulong deliveryTag = (ulong)Interlocked.Increment(ref _deliveryTagCounter);
-
-                (BasicProperties props, Dictionary<string, object?> amqpHeaders) =
-                    _headerMapper.MapOutbound(outbound.Headers);
-
-                // Stamp the mapping epoch directly into the AMQP header dictionary (not into
-                // outbound.Headers) because RabbitMqHeaderMapper.MapOutbound deliberately drops
-                // all "BW-" prefixed canonical headers. The pre-boxed reference is reused for
-                // every message in the batch — zero per-message allocation when topology is stable.
-                if (_cachedEpochBoxed is not null)
-                {
-                    amqpHeaders[MappingEpochHeaderName] = _cachedEpochBoxed;
-                }
-
-                // ContentType is always set from the OutboundMessage's dedicated field
-                // (takes precedence over any "content-type" header in the dictionary).
-                if (!string.IsNullOrEmpty(outbound.ContentType))
-                {
-                    props.ContentType = outbound.ContentType;
-                }
-
-                if (amqpHeaders.Count > 0)
-                {
-                    props.Headers = amqpHeaders;
-                }
-
-                try
-                {
-                    await channel.BasicPublishAsync<BasicProperties>(
-                        exchange: exchange,
-                        routingKey: outbound.RoutingKey,
-                        mandatory: mandatory,
-                        basicProperties: props,
-                        body: outbound.Body,
-                        cancellationToken: cancellationToken).ConfigureAwait(false);
-
-                    results[i] = new SendResult(IsConfirmed: true, DeliveryTag: deliveryTag);
-                }
-                catch (PublishException ex) when (ex.IsReturn)
-                {
-                    // Guaranteed-routing mode only (mandatory:true): the broker accepted the publish
-                    // but could not route it to any queue and returned it (surfaced synchronously as
-                    // PublishException.IsReturn because the channel has publisher-confirm tracking on).
-                    // Report it as not confirmed so the caller (e.g. the outbox) retries instead of
-                    // treating an unroutable message as delivered. Continue the batch (per-message result).
-                    // SEC: log only the exchange + routing key (topology structure), never body/headers.
-                    LogPublishMessageReturned(exchange, outbound.RoutingKey);
-                    results[i] = new SendResult(IsConfirmed: false, DeliveryTag: deliveryTag);
-                }
-                catch (PublishException)
-                {
-                    // Broker sent a Nack — message was not durably stored. Continue the batch.
-                    results[i] = new SendResult(IsConfirmed: false, DeliveryTag: deliveryTag);
-                }
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            throw new BareWireTransportException(
-                message: "Connection-level failure during batch send.",
-                transportName: TransportName,
-                endpointAddress: null,
-                innerException: ex);
-        }
-        finally
-        {
+            // Every publication goes over the publish connection; the consume connection is never used here.
+            IConnection publishConnection;
             try
             {
-                await channel.CloseAsync(cancellationToken).ConfigureAwait(false);
+                publishConnection = await EnsurePublishConnectedAsync(boundOpen: false, cancellationToken)
+                    .ConfigureAwait(false);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException and not ObjectDisposedException)
             {
-                LogPublishChannelCloseError(ex);
+                throw new BareWireTransportException(
+                    message: "Failed to establish connection before sending batch.",
+                    transportName: TransportName,
+                    endpointAddress: null,
+                    innerException: ex);
             }
 
-            await channel.DisposeAsync().ConfigureAwait(false);
+            // A blocked connection is broker flow control, not a failure: wait for the unblock (bounded only by the
+            // caller's token) before a channel is opened or anything is published.
+            _publishBlockGates.TryGetValue(publishConnection, out PublishBlockGate? gate);
+            if (gate is { IsBlocked: true })
+            {
+                await WaitForPublishUnblockAsync(gate, cancellationToken).ConfigureAwait(false);
+            }
+
+            long blockCountBefore = gate?.BlockCount ?? 0;
+
+            var channelOptions = new CreateChannelOptions(
+                publisherConfirmationsEnabled: true,
+                publisherConfirmationTrackingEnabled: true);
+
+            IChannel channel;
+            try
+            {
+                channel = await publishConnection
+                    .CreateChannelAsync(channelOptions, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsCausedByPublishBlock(ex, gate, blockCountBefore, cancellationToken))
+            {
+                // The broker stopped reading the blocked connection, so the channel request timed out. Not a failure
+                // of the batch: wait at the top of the loop and open the channel again.
+                continue;
+            }
+
+            // Memoize the mapping epoch keyed on the topology reference.
+            // ReferenceEquals is O(1) — recompute only when _options.Topology is reassigned.
+            // The pre-boxed object reference is reused for every message in the batch → zero
+            // per-message boxing allocation (the box is created once per topology change).
+            if (!ReferenceEquals(_cachedEpochTopology, _options.Topology))
+            {
+                _cachedEpochTopology = _options.Topology;
+                _cachedEpoch = MappingEpochCalculator.Compute(_options.Topology);
+                _cachedEpochBoxed = _cachedEpoch is { } e ? (object)e : null;
+            }
+
+            bool interruptedByBlock = false;
+
+            try
+            {
+                for (; next < messages.Count; next++)
+                {
+                    OutboundMessage outbound = messages[next];
+
+                    bool hasExchangeHeader = outbound.Headers.TryGetValue("BW-Exchange", out string? headerExchange);
+                    string exchange = hasExchangeHeader
+                        ? headerExchange!
+                        : _options.DefaultExchange;
+
+                    // Fail-fast: throw only when the caller did NOT supply a BW-Exchange header AND no
+                    // DefaultExchange is configured. If the header is present (even as ""), honour it —
+                    // BareWireSendEndpoint uses BW-Exchange="" for the queue: scheme (AMQP default exchange).
+                    if (!hasExchangeHeader && string.IsNullOrEmpty(_options.DefaultExchange))
+                    {
+                        throw new BareWireConfigurationException(
+                            optionName: "Exchange",
+                            optionValue: exchange,
+                            expectedValue: "No exchange resolved for the outbound message. " +
+                                           "Configure a DefaultExchange, call MapExchange<T>(), " +
+                                           "or pass the BW-Exchange header on each publish call per ADR-002.");
+                    }
+
+                    ulong deliveryTag = (ulong)Interlocked.Increment(ref _deliveryTagCounter);
+
+                    (BasicProperties props, Dictionary<string, object?> amqpHeaders) =
+                        _headerMapper.MapOutbound(outbound.Headers);
+
+                    // Stamp the mapping epoch directly into the AMQP header dictionary (not into
+                    // outbound.Headers) because RabbitMqHeaderMapper.MapOutbound deliberately drops
+                    // all "BW-" prefixed canonical headers. The pre-boxed reference is reused for
+                    // every message in the batch — zero per-message allocation when topology is stable.
+                    if (_cachedEpochBoxed is not null)
+                    {
+                        amqpHeaders[MappingEpochHeaderName] = _cachedEpochBoxed;
+                    }
+
+                    // ContentType is always set from the OutboundMessage's dedicated field
+                    // (takes precedence over any "content-type" header in the dictionary).
+                    if (!string.IsNullOrEmpty(outbound.ContentType))
+                    {
+                        props.ContentType = outbound.ContentType;
+                    }
+
+                    if (amqpHeaders.Count > 0)
+                    {
+                        props.Headers = amqpHeaders;
+                    }
+
+                    try
+                    {
+                        await channel.BasicPublishAsync<BasicProperties>(
+                            exchange: exchange,
+                            routingKey: outbound.RoutingKey,
+                            mandatory: mandatory,
+                            basicProperties: props,
+                            body: outbound.Body,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                        results[next] = new SendResult(IsConfirmed: true, DeliveryTag: deliveryTag);
+                    }
+                    catch (PublishException ex) when (ex.IsReturn)
+                    {
+                        // Guaranteed-routing mode only (mandatory:true): the broker accepted the publish
+                        // but could not route it to any queue and returned it (surfaced synchronously as
+                        // PublishException.IsReturn because the channel has publisher-confirm tracking on).
+                        // Report it as not confirmed so the caller (e.g. the outbox) retries instead of
+                        // treating an unroutable message as delivered. Continue the batch (per-message result).
+                        // SEC: log only the exchange + routing key (topology structure), never body/headers.
+                        LogPublishMessageReturned(exchange, outbound.RoutingKey);
+                        results[next] = new SendResult(IsConfirmed: false, DeliveryTag: deliveryTag);
+                    }
+                    catch (PublishException)
+                    {
+                        // Broker sent a Nack — message was not durably stored. Continue the batch.
+                        results[next] = new SendResult(IsConfirmed: false, DeliveryTag: deliveryTag);
+                    }
+                    catch (Exception ex) when (IsCausedByPublishBlock(ex, gate, blockCountBefore, cancellationToken))
+                    {
+                        // The block broke this publish (channel closed or confirm wait timed out). Resume from this
+                        // message on a new channel once the broker unblocks. The message may already have reached
+                        // the broker, so it can be delivered twice (at-least-once), never lost.
+                        interruptedByBlock = true;
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                throw new BareWireTransportException(
+                    message: "Connection-level failure during batch send.",
+                    transportName: TransportName,
+                    endpointAddress: null,
+                    innerException: ex);
+            }
+            finally
+            {
+                if (interruptedByBlock)
+                {
+                    // The broker does not read this connection, so a close handshake would wait for its timeout.
+                    // Release the channel in the background (tracked, bounded by the dispose wait).
+                    TrackPendingClose(
+                        Task.Run(() => CloseInterruptedPublishChannelAsync(channel), CancellationToken.None));
+                }
+                else
+                {
+                    try
+                    {
+                        await channel.CloseAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogPublishChannelCloseError(ex);
+                    }
+
+                    await channel.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+
+            if (!interruptedByBlock)
+            {
+                return results;
+            }
+        }
+    }
+
+    // Never throws: closes a publish channel abandoned because of a broker block. The broker does not read the
+    // connection, so the close is bounded by ShutdownStepTimeout (and the adapter's dispose), as is the dispose;
+    // an abandoned close keeps running in the client and its outcome is observed and dropped.
+    private async Task CloseInterruptedPublishChannelAsync(IChannel channel)
+    {
+        try
+        {
+            using var budget = new CancellationTokenSource(ShutdownStepTimeout, _timeProvider);
+            using var closeToken = CancellationTokenSource.CreateLinkedTokenSource(budget.Token, _disposeToken);
+            await WaitBoundedAsync(channel.CloseAsync(closeToken.Token), closeToken.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            LogPublishChannelCloseError(ex);
         }
 
-        return results;
+        try
+        {
+            await DisposeBoundedAsync(channel.DisposeAsync()).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            LogPublishChannelCloseError(ex);
+        }
     }
 
     public async IAsyncEnumerable<InboundMessage> ConsumeAsync(
@@ -938,19 +1027,55 @@ internal sealed partial class RabbitMqTransportAdapter
 
         _activeConsumers.Clear();
 
-        // Exactly one side closes a connection: this exchange, or the caller that created it after the disposed flag
-        // was set (see EnsureConnectedAsync). A connection that is still being created when this runs is therefore
-        // closed by that caller, possibly after DisposeAsync has returned; that close is bounded by the same
-        // limits as the one below.
+        // Detaches the delayed redelivery channels and starts their closes. Runs before the snapshot of the pending
+        // closes below, so those closes are waited for under the same bound as the connection closes.
+        await _delayedRedeliveryChannels.DisposeAsync().ConfigureAwait(false);
+
+        // Exactly one side closes each connection: this exchange, or the caller that created it after the disposed
+        // flag was set (see EnsureConnectedAsync and EnsurePublishConnectedSlowAsync). A connection that is still
+        // being created when this runs is therefore closed by that caller, possibly after DisposeAsync has
+        // returned; that close is bounded by the same limits as the ones below. Both connections close in
+        // parallel together with the background closes already in progress (replaced and late publish
+        // connections), under one bound, so the worst case is one close step rather than their sum.
         IConnection? connection = Interlocked.Exchange(ref _connection, null);
+        IConnection? publishConnection = Interlocked.Exchange(ref _publishConnection, null);
+
+        var closes = new List<Task>(2 + _pendingConnectionCloses.Count);
         if (connection is not null)
         {
-            await CloseAndDisposeConnectionAsync(connection).ConfigureAwait(false);
+            closes.Add(CloseAndDisposeConnectionAsync(connection));
         }
 
-        // _connectionLock is intentionally not disposed: a SemaphoreSlim whose AvailableWaitHandle was never read
-        // holds no unmanaged resource, and disposing it under a holder or a waiter turns their Release or WaitAsync
-        // into an ObjectDisposedException. Waiters are woken by _disposeToken instead.
+        if (publishConnection is not null)
+        {
+            closes.Add(CloseAndDisposeConnectionAsync(publishConnection));
+        }
+
+        closes.AddRange(_pendingConnectionCloses.Keys);
+
+        if (closes.Count > 0)
+        {
+            try
+            {
+                await Task.WhenAll(closes).WaitAsync(PendingCloseWaitTimeout, _timeProvider).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                LogPendingCloseWaitTimedOut();
+            }
+            catch (Exception ex)
+            {
+                // The close helpers never throw; this is a backstop so the CTS below is still disposed.
+                LogConnectionCloseError(ex);
+            }
+        }
+
+        _timeoutPool.Dispose();
+
+        // _connectionLock and _publishConnectionLock are intentionally not disposed: a SemaphoreSlim whose
+        // AvailableWaitHandle was never read holds no unmanaged resource, and disposing it under a holder or a
+        // waiter turns their Release or WaitAsync into an ObjectDisposedException. Waiters are woken by
+        // _disposeToken instead.
         _disposeCts.Dispose();
     }
 
@@ -987,12 +1112,16 @@ internal sealed partial class RabbitMqTransportAdapter
     }
 
     private async Task EnsureConnectedAsync(CancellationToken cancellationToken)
+        => await EnsureConnectedCoreAsync(cancellationToken).ConfigureAwait(false);
+
+    // Returns the connection this call opened and stored, or null when an open connection already existed.
+    private async Task<IConnection?> EnsureConnectedCoreAsync(CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         if (_connection is { IsOpen: true })
         {
-            return;
+            return null;
         }
 
         // Dispose wakes a caller that waits for the lock or is creating the connection. The caller's own token
@@ -1015,51 +1144,40 @@ internal sealed partial class RabbitMqTransportAdapter
 
             if (_connection is { IsOpen: true })
             {
-                return;
+                return null;
             }
 
-            var uri = new Uri(_options.ConnectionString);
-
-            var factory = new ConnectionFactory
-            {
-                Uri = uri,
-                AutomaticRecoveryEnabled = _options.AutomaticRecoveryEnabled,
-                NetworkRecoveryInterval = _options.NetworkRecoveryInterval,
-            };
-
-            // Must follow the initializer: the Uri setter copies the URI user info into UserName/Password.
-            RabbitMqConnectionCredentials.ApplyOverrides(factory, _options);
-
-            if (_options.ConfigureTls is not null)
-            {
-                string serverName = uri.Host;
-                var tlsConfigurator = new RabbitMqTlsConfigurator();
-                _options.ConfigureTls(tlsConfigurator);
-                factory.Ssl = tlsConfigurator.Build(serverName);
-            }
-            else if (_options.SslOptions is not null)
-            {
-                factory.Ssl = _options.SslOptions;
-            }
-            else if (uri.Scheme.Equals("amqps", StringComparison.OrdinalIgnoreCase))
-            {
-                LogAmqpsWithoutTlsConfig();
-            }
+            // Built only now, after the lock and the IsOpen re-check, by the logic shared with the publish connection.
+            ConnectionFactory factory = BuildConnectionFactory(ConsumeConnectionName);
 
             IConnection connection;
+            Task<IConnection>? openTask = null;
             try
             {
-                connection = await CreateConnection(factory, linked.Token).ConfigureAwait(false);
+                openTask = CreateConnection(factory, linked.Token);
+
+                // Bounded by the caller's token even when the client does not honour it (the advisory start limit
+                // travels in it). A dispose still reaches the seam through linked.Token only, so a dispose behaves
+                // exactly as before.
+                connection = await openTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+                // A caller's cancellation that fired while the seam ran wins over a connection delivered at the
+                // same moment.
+                cancellationToken.ThrowIfCancellationRequested();
             }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested && Volatile.Read(ref _disposed) != 0)
+            catch (Exception)
             {
+                AbandonConsumeOpen(openTask);
+
                 // The client may wrap the cancellation raised by the dispose token (for example in
                 // BrokerUnreachableException); the caller sees one exception type whatever the client threw.
-                throw new ObjectDisposedException(GetType().FullName);
+                ObjectDisposedException.ThrowIf(
+                    !cancellationToken.IsCancellationRequested && Volatile.Read(ref _disposed) != 0, this);
+
+                throw;
             }
 
-            connection.ConnectionShutdownAsync += OnConnectionShutdownAsync;
-            connection.RecoverySucceededAsync += OnRecoverySucceededAsync;
+            AttachConnectionLogging(connection, ConsumeConnectionName);
 
             // Publish, then re-check. Pairs with the CompareExchange on _disposed and the Interlocked.Exchange on
             // _connection in DisposeAsync: whichever side runs second takes the connection out of the field and
@@ -1076,6 +1194,7 @@ internal sealed partial class RabbitMqTransportAdapter
             }
 
             LogConnectionEstablished(connection.Endpoint.HostName, connection.Endpoint.Port);
+            return connection;
         }
         finally
         {
@@ -1083,17 +1202,47 @@ internal sealed partial class RabbitMqTransportAdapter
         }
     }
 
-    private Task OnConnectionShutdownAsync(object sender, ShutdownEventArgs args)
+    // Same rule as OpenPublishConnectionAsync: an abandoned seam task that is still running or already delivered a
+    // connection goes to a tracked background close, a faulted one is only observed.
+    private void AbandonConsumeOpen(Task<IConnection>? openTask)
     {
-        LogConnectionShutdown(args.Cause?.ToString() ?? "unknown", args.ReplyText ?? string.Empty);
-        return Task.CompletedTask;
+        if (openTask is null)
+        {
+            return;
+        }
+
+        if (!openTask.IsCompleted || openTask.IsCompletedSuccessfully)
+        {
+            TrackPendingClose(CloseLateConsumeConnectionAsync(openTask));
+        }
+        else
+        {
+            ObserveAbandoned(openTask);
+        }
     }
 
-    private Task OnRecoverySucceededAsync(object sender, AsyncEventArgs args)
+    // Never throws: closes a consume connection the seam delivers after the caller stopped waiting.
+    private async Task CloseLateConsumeConnectionAsync(Task<IConnection> pendingOpen)
     {
-        LogRecoverySucceeded();
-        return Task.CompletedTask;
+        try
+        {
+            IConnection late = await pendingOpen.ConfigureAwait(false);
+            await CloseAndDisposeConnectionAsync(late).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // The seam honoured the token after all: no connection exists.
+        }
+        catch (Exception ex)
+        {
+            // Type only: the message of a connection failure can carry the broker URI.
+            LogLateConsumeConnectionOpenFailed(ex.GetType().Name);
+        }
     }
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "Opening the RabbitMQ consume connection failed after the caller stopped waiting ({ExceptionType}).")]
+    private partial void LogLateConsumeConnectionOpenFailed(string exceptionType);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "RabbitMQ connection established to {Host}:{Port}.")]
     private partial void LogConnectionEstablished(string host, int port);
@@ -1105,11 +1254,13 @@ internal sealed partial class RabbitMqTransportAdapter
     private partial void LogTopologyDeployed(
         int exchangeCount, int queueCount, int queueBindingCount, int exchangeBindingCount);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "RabbitMQ connection shut down. Cause: {Cause}. ReplyText: {ReplyText}.")]
-    private partial void LogConnectionShutdown(string cause, string replyText);
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "RabbitMQ connection '{ConnectionName}' shut down. Cause: {Cause}. ReplyText: {ReplyText}.")]
+    private partial void LogConnectionShutdown(string connectionName, string cause, string replyText);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "RabbitMQ connection recovery succeeded.")]
-    private partial void LogRecoverySucceeded();
+    [LoggerMessage(Level = LogLevel.Information,
+        Message = "RabbitMQ connection '{ConnectionName}' recovery succeeded.")]
+    private partial void LogRecoverySucceeded(string connectionName);
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Cannot settle message {MessageId} ({Action}, delivery tag {DeliveryTag}): consumer channel " +

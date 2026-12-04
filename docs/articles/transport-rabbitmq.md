@@ -87,6 +87,24 @@ transport.Host("amqp://broker.internal:5672/", h =>
 });
 ```
 
+### Bus start
+
+The bus opens both connections (`BareWire-consume`, then `BareWire-publish`) in `StartAsync`, so
+`StartAsync` performs two connection handshakes and every bus holds both connections from start — also a
+service that only publishes or only consumes, and a bus without receive endpoints that never publishes.
+
+- When at least one receive endpoint with consumers uses delayed redelivery, a failure to open either
+  connection fails `StartAsync` with `BareWireTransportException` (the original error is its
+  `InnerException`). The connection opened by that attempt is closed and the bus stays stopped. Each of
+  the two opens is bounded by the RabbitMQ client's connection timeout plus its handshake timeout, and
+  closing a connection from the failed attempt can add up to about 11 seconds, so pass a cancellation
+  token to `StartAsync` as the hard bound.
+- Otherwise both opens together are bounded by `DelayedRedeliveryConfirmTimeout`. A failure or timeout is
+  logged as a warning (exception type names only), the bus starts anyway, and a connection that is not
+  open yet opens on first use.
+- Cancelling `StartAsync` always surfaces as `OperationCanceledException`. `ConnectionTimeout` does not
+  bound these opens.
+
 ### Connection recovery and health
 
 The client recovers a lost connection automatically, retrying every 5 seconds. After recovery it
@@ -159,6 +177,12 @@ per-key ordering. See [Publishing and Consuming](publishing-and-consuming.md),
 [Consumer Routing Keys](consumer-routing-keys.md), and
 [Per-Key Consumer Ordering](per-key-ordering.md).
 
+> [!NOTE]
+> RabbitMQ 4.3 and later reject a queue that is both non-durable and non-exclusive, unless the broker
+> permits the deprecated `transient_nonexcl_queues` feature. Declare queues with `durable: true` (the
+> default of `DeclareQueue` and `DeclareTopology`). Combine it with `autoDelete: true` when the queue
+> should disappear once its last consumer disconnects.
+
 ## Settlement and dead-lettering
 
 When a consumer succeeds the message is acknowledged; when it throws, BareWire retries up to
@@ -166,6 +190,52 @@ When a consumer succeeds the message is acknowledged; when it throws, BareWire r
 queue, the failed message is routed to the DLX rather than discarded — without one, a rejected
 message is permanently lost (and BareWire logs a warning). Always configure a DLX on production
 queues. See [Retry and Dead Letter Queues](retry-and-dlq.md).
+
+## Delayed redelivery
+
+Delayed redelivery (second-level retry) holds a message that failed its in-process retries for a longer interval before it returns to the endpoint queue. Enable it with `UseDelayedRedelivery` on a receive endpoint, or on a single consumer inside `Consumer<TConsumer, TMessage>(c => ...)`; both accept the same configuration delegate (`Intervals`, `Handle`, `Ignore`, `FullRetryEachCycle`) and the consumer form overrides the endpoint one. The level queues it publishes to must be declared with `DeclareDelayedRedelivery`; configuration, limits and operations are covered in [Delayed Redelivery](delayed-redelivery.md).
+
+```csharp
+rmq.ReceiveEndpoint("orders", e =>
+{
+    e.UseDelayedRedelivery(d => d.Intervals(TimeSpan.FromMinutes(10), TimeSpan.FromHours(1)));
+    e.Consumer<OrderConsumer, OrderCreated>();
+});
+```
+
+How the transport redelivers a message:
+
+- With the TTL plus dead-letter cascade strategy (default) it publishes a copy of the message to the level queue for the current interval: the level queue expires the copy and dead-letters it back to the endpoint queue. With the experimental `NativeDeliveryTime` strategy (`DeclareDelayedRedelivery(queue, d => d.Strategy(RabbitMqDelayedRedeliveryStrategy.NativeDeliveryTime).Intervals(...))`, diagnostic `BWEXP0043`) no level queues are declared: it publishes the copy to the endpoint queue with `x-opt-delivery-time` set to now plus the delay, and the broker holds it until that time. That strategy needs RabbitMQ 4.4 or later and a quorum endpoint queue declared with the BareWire topology, and rejects `MaxLength` and `MaxLengthBytes`; the transport writes `x-opt-delivery-time` itself and `MapHeader` rejects that header name. Both strategies use the default exchange and a publisher confirm on a dedicated confirm channel per endpoint (on the publish connection).
+- The copy carries the counters `BW-DelayedRedeliveryCount` and `BW-DelayedRedeliveryDeferrals`. Broker-managed headers (`x-death`, `x-first-death-*`, `x-last-death-*`, `x-delivery-count`, `x-opt-delivery-time`, `x-received-from`, `CC` and `BCC`) are stripped from the copy.
+- The wait for the confirm is bounded by `DelayedRedeliveryConfirmTimeout` (5 seconds by default). The same bound also covers acquiring the confirm channel.
+- Outcome of the attempt: a confirm acknowledges the original delivery; a broker nack or a returned message (`basic.return`, for example when no level queue matches the delay) dead-letters the original; a timeout or a closed channel requeues the original after the backoff, so the message is never lost.
+- After 3 consecutive confirm timeouts the confirm channel of that endpoint is closed and recreated.
+- A message is dead-lettered without being published when the delay is not a whole number of seconds or the level queue name is longer than 255 bytes of UTF-8 (TTL plus dead-letter cascade only), or an AMQP short string property of the copy is longer than 255 UTF-8 bytes.
+- A message is also dead-lettered without being published when the headers of the copy would not fit one AMQP frame (`frame_max`, 128 KiB by default, or the value the publish connection negotiated). A header that fitted the original can grow in the copy, for example when invalid UTF-8 bytes in a value become the three-byte replacement character.
+- There is no limiter for outstanding confirms; the number of unconfirmed publishes on a channel is bounded by the endpoint `ConcurrentMessageLimit`.
+- The longest configurable interval is 4 294 967 seconds (about 49.7 days): intervals are whole seconds and at most 2^32 - 1 ms, the broker `x-message-ttl` limit, which the adapter also applies to `NativeDeliveryTime`.
+- Inbox deduplication across redelivery cycles needs a producer-assigned `MessageId`; a message without one is a new message on each cycle from the Inbox point of view.
+
+### Startup topology validation
+
+The level queue names belong to the transport. When the RabbitMQ configuration is built (`AddBareWireRabbitMq`), `BareWireConfigurationException` is thrown when a receive endpoint name is a level queue name or contains `.delayed-redelivery.`, or when the topology declares a level queue twice or differently from `DeclareDelayedRedelivery` (other flags or arguments; the message never contains argument values), binds an exchange to a level queue, or dead-letters another queue into a level queue through the default exchange. These rules catch configuration mistakes; they do not protect against forged messages, because the default exchange still reaches every queue.
+
+When at least one receive endpoint with consumers uses delayed redelivery, `StartAsync` validates the delayed redelivery topology before the topology is deployed: the configuration checks run before any connection opens, the broker checks once both connections are open. The topology rules above run again on the topology the bus deploys, so a topology registered outside the configurator is checked too. `StartAsync` then fails with `BareWireConfigurationException` (the option name is in brackets) and the bus stays stopped when:
+
+- a starting endpoint has no `DeclareDelayedRedelivery` for its queue (`{endpoint}.DelayedRedelivery`);
+- the intervals of `UseDelayedRedelivery` differ from the declared ones (`{endpoint}.DelayedRedelivery.Intervals.Declaration`);
+- the declared endpoint queue has `x-overflow: drop-head`, or has `x-max-length` / `x-max-length-bytes` without `x-overflow` (the broker then defaults to `drop-head`) (`{endpoint}.x-overflow`), because a full queue would silently drop the oldest redelivered copy; set `x-overflow` to `reject-publish` or `reject-publish-dlx` on a length-limited endpoint queue;
+- a level queue that the bus does not deploy itself does not exist on the broker (`DeclareDelayedRedelivery.LevelQueues`, the value lists the missing queues);
+- with `NativeDeliveryTime`, the declared endpoint queue is not a quorum queue (`{endpoint}.x-queue-type`);
+- with `NativeDeliveryTime`, the broker version in the connection `ServerProperties` is lower than 4.4 (`RabbitMQ.ServerProperties.version`).
+
+With the standard registration the bus deploys the level queues itself, so nothing is checked on the broker. Only level queues missing from the topology the bus deploys (for example queues created by CI/CD or by an operator) are checked with a passive `queue.declare` on the consume connection, one throw-away channel per queue, one queue at a time. Each check is bounded by `DelayedRedeliveryConfirmTimeout`, so the checks add at most (starting endpoints with such level queues) x (up to 20 levels) x `DelayedRedeliveryConfirmTimeout` to the start. A broker failure during the checks fails `StartAsync` with `BareWireTransportException` (constant message, the original error is its `InnerException`, only exception type names are logged), and the connections opened by the attempt are closed, which can add up to about 11 seconds.
+
+Permissions for the check: on RabbitMQ 4.3.1 and later a passive declare needs at least one of `configure`, `write` or `read` on the level queue. Without it the broker refuses the check (403) and the start fails with that `BareWireTransportException`, so if you withhold `read` from level queues (they are never consumed), keep `configure` or `write` on them for the application user.
+
+Startup warnings (logged; the bus still starts): the declared endpoint queue is a classic queue (TTL plus dead-letter cascade only); the declared quorum endpoint queue has no `x-dead-letter-exchange`; `DeclareDelayedRedelivery` sets neither `MaxLength` nor `MaxLengthBytes` (TTL plus dead-letter cascade only).
+
+Not checked: broker policies, the arguments of queues declared outside BareWire and feature flags cannot be read over AMQP 0-9-1, and topology deployed with `IBusControl.DeployTopologyAsync` after the bus has started does not go through the startup checks. Keeping these consistent is the operator's responsibility.
 
 ## Routing semantics
 
@@ -207,23 +277,32 @@ Headers prefixed `BW-` are reserved for BareWire and the transport itself.
 - **Send side** — an unmapped `BW-*` header in any letter case (`BW-Forged`, `bw-forged`, `Bw-Forged`)
   is not published; it never reaches the broker.
 - **Receive side** — an unmapped raw AMQP header whose name starts with `BW-` in any letter case is
-  dropped before the consumer sees it, with two exceptions the transport itself stamps or reads:
+  dropped before the consumer sees it, except for the headers below, which the transport itself stamps
+  or reads:
   - `BW-MappingEpoch` — the diagnostic mapping-epoch marker the transport stamps on the wire itself. A
     forged value only affects diagnostics — it can trigger a spurious warning and overwrite the
     remembered lane epoch, masking or faking a real re-map — never routing, dispatch, or settlement.
   - `BW-MessageType` — accepted only while the AMQP `type` property is empty; the `type` property
     always wins.
-- **Routing metadata is always transport-authoritative** — `BW-Exchange`, `BW-RoutingKey`, and
-  `BW-ConsumerChannelId` are stamped by the transport from the delivery itself, never from a raw
-  header the publisher supplied.
+  - `BW-DelayedRedeliveryCount` and `BW-DelayedRedeliveryDeferrals` — the delayed redelivery counters
+    the transport writes when it republishes a message. They are kept only in that exact letter case,
+    also when `IgnoreUnmappedHeaders()` is set; a value longer than 10 characters, or one that is not
+    text, bytes or a number, is dropped on read.
+- **Routing metadata is always transport-authoritative** — `BW-Exchange`, `BW-RoutingKey`,
+  `BW-ConsumerChannelId`, and `BW-Redelivered` are stamped by the transport from the delivery itself,
+  never from a raw header the publisher supplied. `BW-Redelivered` is set to `true` only when the
+  broker flags the delivery as redelivered; a raw `BW-Redelivered` header on the wire is dropped.
 - **What the publisher still controls** — the message type (via the AMQP `type` property, or a raw
   `BW-MessageType` header while `type` is empty), `message-id`, `correlation-id`, `reply-to`,
-  `content-type`, `traceparent`, and the routing key value used at publish time. For untrusted
+  `content-type`, `traceparent`, the routing key value used at publish time, and the two delayed
+  redelivery counters `BW-DelayedRedeliveryCount` and `BW-DelayedRedeliveryDeferrals` (exact letter
+  case, at most 10 characters). Consumer code must not trust the counters: the transport only clamps
+  them. For untrusted
   publishers, restrict access with broker permissions or an authorization middleware rather than
   relying on the header filter alone.
 - **The in-memory transport applies the same reserved-prefix rule, with the same nuance** — both
-  transports strip an unmapped `BW-*` header the publisher sets, and both let `BW-MessageType` through.
-  RabbitMQ narrows that to the case where the AMQP `type` property is empty, and additionally lets you
+  transports strip an unmapped `BW-*` header the publisher sets (on RabbitMQ, except the two delayed
+  redelivery counters), and both let `BW-MessageType` through. RabbitMQ narrows that to the case where the AMQP `type` property is empty, and additionally lets you
   carry any other `BW-*` header through the broker with an explicit mapping — the in-memory transport
   has no mapping mechanism, so it never round-trips one.
 
@@ -236,7 +315,12 @@ transport.ConfigureHeaderMapping(headers =>
 });
 ```
 
-> **Behavior change:** an unmapped raw `BW-*` header a publisher sets no longer reaches consumers. To
+`BW-DelayedRedeliveryCount`, `BW-DelayedRedeliveryDeferrals`, and `BW-Redelivered` are written only by
+the transport. `MapHeader`, `MapCorrelationId`, and `MapMessageType` reject these three names in any
+letter case, on either side of a mapping, with a `BareWireConfigurationException` at configuration time.
+
+> **Behavior change:** an unmapped raw `BW-*` header a publisher sets no longer reaches consumers,
+> except the two delayed redelivery counters described above. To
 > keep one, map it explicitly as shown above. For the message type, set the AMQP `type` property or
 > configure `MapMessageType(...)` — a raw `BW-MessageType` header keeps working only while the `type`
 > property is empty.

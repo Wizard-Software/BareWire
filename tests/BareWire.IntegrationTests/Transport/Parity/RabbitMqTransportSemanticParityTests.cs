@@ -163,7 +163,7 @@ public sealed class RabbitMqTransportSemanticParityTests(AspireFixture fixture)
         exchanges.Add(new ExchangeDeclaration(deferExchange, ExchangeType.Fanout, Durable: false));
         queues.Add(new QueueDeclaration(
             delayQueue,
-            Durable: false,
+            Durable: true,
             Arguments: new Dictionary<string, object>
             {
                 ["x-message-ttl"] = delayMs,

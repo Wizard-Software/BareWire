@@ -1,4 +1,5 @@
 using BareWire.Abstractions;
+using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Topology;
 using BareWire.Transport.RabbitMQ.Configuration;
 using BareWire.Transport.RabbitMQ.Internal;
@@ -16,6 +17,7 @@ internal sealed class RabbitMqTopologyConfigurator : ITopologyConfigurator
     private readonly List<QueueDeclaration> _queues = [];
     private readonly List<ExchangeQueueBinding> _exchangeQueueBindings = [];
     private readonly List<ExchangeExchangeBinding> _exchangeExchangeBindings = [];
+    private readonly List<DelayedRedeliveryDeclaration> _delayedRedeliveryDeclarations = [];
 
     // Shared BY REFERENCE with the owning RabbitMqConfigurator so DeclareExchange<T> write-through
     // lands in the SAME per-type map set as MapExchange<T> / MapRoutingKey<T> / Publish<T> — one
@@ -101,6 +103,35 @@ internal sealed class RabbitMqTopologyConfigurator : ITopologyConfigurator
     {
         ArgumentException.ThrowIfNullOrEmpty(queue);
         BindExchangeToQueue(RequestExchangeNameFormatter.Format<T>(), queue, routingKey: string.Empty);
+    }
+
+    /// <summary>
+    /// Delayed-redelivery declarations recorded so far, in call order. Kept separately from
+    /// <see cref="Build"/> because the native strategy declares no queues.
+    /// </summary>
+    internal IReadOnlyList<DelayedRedeliveryDeclaration> DelayedRedeliveryDeclarations => _delayedRedeliveryDeclarations;
+
+    /// <summary>Returns whether a queue with exactly this name was declared so far (ordinal comparison).</summary>
+    /// <param name="name">The queue name.</param>
+    /// <returns><see langword="true"/> if the queue was declared.</returns>
+    internal bool HasQueue(string name) => _queues.Exists(q => string.Equals(q.Name, name, StringComparison.Ordinal));
+
+    /// <summary>Records a delayed-redelivery declaration; one declaration per endpoint queue.</summary>
+    /// <param name="declaration">The validated declaration.</param>
+    /// <exception cref="BareWireConfigurationException">The endpoint queue already has a declaration.</exception>
+    internal void AddDelayedRedelivery(DelayedRedeliveryDeclaration declaration)
+    {
+        ArgumentNullException.ThrowIfNull(declaration);
+
+        if (_delayedRedeliveryDeclarations.Exists(
+                d => string.Equals(d.EndpointQueue, declaration.EndpointQueue, StringComparison.Ordinal)))
+        {
+            throw new BareWireConfigurationException(
+                "DeclareDelayedRedelivery.EndpointQueue", declaration.EndpointQueue,
+                "at most one delayed-redelivery declaration per endpoint queue");
+        }
+
+        _delayedRedeliveryDeclarations.Add(declaration);
     }
 
     /// <summary>

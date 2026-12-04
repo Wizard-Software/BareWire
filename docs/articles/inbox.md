@@ -13,16 +13,15 @@ The inbox pattern prevents duplicate message processing when the broker redelive
 
 ### Composite Key
 
-The inbox key is `(MessageId, ConsumerType)`. This means:
+The inbox key is `(MessageId, ConsumerType)`, where `ConsumerType` is the receive endpoint name (the `BW-MessageType` header, then a type name, are fallbacks used only when no endpoint name is available). This means:
 
-- The **same message** can be processed by **different consumers** independently (e.g. `EmailConsumer` and `AuditConsumer` both process `PaymentReceived`)
-- The **same consumer** will never process the **same message** twice on the same endpoint
-
-`ConsumerType` is derived from the endpoint name, the `BW-MessageType` header, or the consumer class name as a fallback.
+- The **same message** is processed once per **endpoint**: deduplication covers the whole delivery on that endpoint, not each consumer separately
+- The same message delivered to **different endpoints** (e.g. an `email` queue and an `audit` queue both bound to `PaymentReceived`) is processed independently on each of them
+- The entry is marked processed only after **every** consumer of the delivery has succeeded. When one consumer succeeds and another throws, nothing is marked processed, so a redelivered copy runs every consumer of the endpoint again, including the ones that already succeeded. Their transactional work rolls back together, but non-transactional side effects of each consumer must be idempotent
 
 ### Two-Phase Lock
 
-1. **Lock** — on first receipt the inbox creates an entry with `ExpiresAt = now + InboxLockTimeout`. If an entry already exists and has not expired, the message is rejected.
+1. **Lock** — on first receipt the inbox creates an entry with `ExpiresAt = now + InboxLockTimeout`. If an entry already exists and has not expired, the message is rejected (on endpoints that use delayed redelivery, the copy is deferred instead).
 2. **Mark processed** — after the consumer completes successfully, the middleware sets `ProcessedAt`. Entries with `ProcessedAt != null` never allow reprocessing, even after `ExpiresAt` has elapsed.
 
 If a consumer crashes before marking processed and the lock expires, the broker can redeliver the message and a new lock will be acquired — providing at-least-once semantics with deduplication.
@@ -45,6 +44,12 @@ builder.Services.AddBareWireOutbox(
 - **InboxLockTimeout** — how long a processing lock is held before it expires. Set this higher than your longest expected consumer execution time.
 - **InboxRetention** — how long processed entries are kept before the cleanup service purges them. Must be longer than the maximum broker redelivery window.
 - **CleanupInterval** — how often the background service removes old inbox entries.
+
+### Delayed redelivery intervals
+
+`InboxLockTimeout` must still exceed the longest consumer run time, including in-process retries; otherwise the lock expires during processing and the message may be processed twice. When an endpoint uses `UseDelayedRedelivery`, the inbox settings also constrain its schedule: every delayed redelivery level must be at least `InboxLockTimeout + max(5 s, 10 %)` (35 s with the defaults), and the schedule total must stay below `InboxRetention`. A violation fails bus start with `BareWireConfigurationException`; a bus without such an endpoint starts normally. Keep the schedule well below `InboxRetention`, so that a returning copy, any queue backlog and its processing finish before the inbox row is purged; otherwise a duplicate passes deduplication. `InboxRetention` must exceed `InboxLockTimeout` plus the margin, otherwise no delayed redelivery schedule is possible. A shorter schedule requires lowering `InboxLockTimeout`.
+
+See also: [Delayed Redelivery](delayed-redelivery.md) - schedule, guarantees and operations.
 
 ## Preserving MessageId on Re-Publish
 

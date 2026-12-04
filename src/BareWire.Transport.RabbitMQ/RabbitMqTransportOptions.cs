@@ -2,6 +2,7 @@ using BareWire.Abstractions.Configuration;
 using BareWire.Abstractions.Topology;
 using BareWire.Abstractions.Exceptions;
 using BareWire.Transport.RabbitMQ.Configuration;
+using BareWire.Transport.RabbitMQ.Topology;
 using RabbitMQ.Client;
 
 namespace BareWire.Transport.RabbitMQ;
@@ -79,10 +80,23 @@ internal sealed class RabbitMqTransportOptions
     public bool GuaranteedRouting { get; set; }
 
     /// <summary>
+    /// How long to wait for the broker to confirm a message republished for delayed redelivery.
+    /// Defaults to 5 seconds; the allowed range is (0, 60 s]. Set via
+    /// <see cref="IRabbitMqConfigurator.DelayedRedeliveryConfirmTimeout"/>.
+    /// </summary>
+    public TimeSpan DelayedRedeliveryConfirmTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
     /// The accumulated topology declaration produced by <see cref="IRabbitMqConfigurator.ConfigureTopology"/>.
     /// <see langword="null"/> when no topology was configured.
     /// </summary>
     public TopologyDeclaration? Topology { get; set; }
+
+    /// <summary>
+    /// Snapshot of the delayed-redelivery declarations recorded by <see cref="IRabbitMqConfigurator.ConfigureTopology"/>
+    /// (<c>DeclareDelayedRedelivery</c>). The adapter uses it to validate the topology the bus starts with.
+    /// </summary>
+    internal IReadOnlyList<DelayedRedeliveryDeclaration> DelayedRedeliveryDeclarations { get; set; } = [];
 
     /// <summary>
     /// The accumulated receive endpoint configurations produced by
@@ -141,6 +155,23 @@ internal sealed class RabbitMqTransportOptions
                 optionName: nameof(RecoveryHealthTimeout),
                 optionValue: recoveryHealthTimeout.ToString(),
                 expectedValue: "A positive TimeSpan");
+        }
+
+        ValidateDelayedRedeliveryConfirmTimeout(DelayedRedeliveryConfirmTimeout);
+    }
+
+    /// <summary>
+    /// The single rule for the delayed-redelivery confirm timeout: greater than zero and at most 60 seconds.
+    /// Shared by the fluent configurator and <see cref="Validate"/>.
+    /// </summary>
+    internal static void ValidateDelayedRedeliveryConfirmTimeout(TimeSpan timeout)
+    {
+        if (timeout <= TimeSpan.Zero || timeout > TimeSpan.FromSeconds(60))
+        {
+            throw new BareWireConfigurationException(
+                optionName: nameof(DelayedRedeliveryConfirmTimeout),
+                optionValue: timeout.ToString(),
+                expectedValue: "a positive TimeSpan not greater than 60 seconds: (0, 60 s]");
         }
     }
 }

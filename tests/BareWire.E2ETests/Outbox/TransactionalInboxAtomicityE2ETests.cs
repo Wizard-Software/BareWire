@@ -148,7 +148,7 @@ public sealed class TransactionalInboxAtomicityE2ETests : IAsyncLifetime
             _sharedCallCount = sharedCallCount;
         }
 
-        public ValueTask<bool> TryLockAsync(
+        public ValueTask<InboxLockResult> TryLockAsync(
             Guid messageId,
             string consumerType,
             TimeSpan lockTimeout,

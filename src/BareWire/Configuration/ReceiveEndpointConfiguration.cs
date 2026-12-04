@@ -40,6 +40,13 @@ internal sealed class ReceiveEndpointConfiguration : IReceiveEndpointConfigurato
     internal IReadOnlyList<Type> RawConsumerTypes => _rawConsumerTypes;
     internal IReadOnlyList<Type> SagaTypes => _sagaTypes;
 
+    /// <summary>
+    /// Gets the deferred endpoint-level delayed redelivery configuration captured by
+    /// <see cref="UseDelayedRedelivery"/>, or <see langword="null"/> when the feature is off. The delegate is
+    /// never run here; it is materialized at startup.
+    /// </summary>
+    internal Action<IDelayedRedeliveryConfigurator>? ConfigureDelayedRedelivery { get; private set; }
+
     internal Type? SerializerOverrideType { get; private set; }
     internal Type? DeserializerOverrideType { get; private set; }
 
@@ -120,6 +127,13 @@ internal sealed class ReceiveEndpointConfiguration : IReceiveEndpointConfigurato
 
         _consumerTypes.Add(typeof(TConsumer));
         _consumerRegistrations.Add(configurator.Build());
+    }
+
+    /// <inheritdoc />
+    public void UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        ConfigureDelayedRedelivery = configure;
     }
 
     /// <inheritdoc />

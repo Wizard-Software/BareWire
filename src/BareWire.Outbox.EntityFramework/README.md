@@ -270,6 +270,8 @@ The following invariants are enforced at startup:
 - `OutboxLockTimeout >= 3 * PollingInterval` — the lock must survive at least one full
   poll-publish-confirm cycle; setting it too low re-introduces duplicate delivery
 
+When an endpoint uses `UseDelayedRedelivery`, each delayed redelivery level must be at least `InboxLockTimeout + max(5 s, 10 %)` (35 s with the defaults) and the schedule total must stay below `InboxRetention`; otherwise bus start fails with `BareWireConfigurationException`. Keep the schedule well below `InboxRetention`, and keep `InboxLockTimeout` above the longest consumer run time including in-process retries, or the message may be processed twice.
+
 ## Schema — Existing Databases
 
 The repository uses `IRelationalDatabaseCreator.CreateTablesAsync` for fresh databases

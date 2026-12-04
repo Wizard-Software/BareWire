@@ -27,6 +27,10 @@ internal static class InMemoryHeaderNames
     /// </summary>
     internal const string RedeliveryCount = "BW-RedeliveryCount";
 
+    // The delayed-redelivery counter headers (BW-DelayedRedeliveryCount / BW-DelayedRedeliveryDeferrals) are
+    // not declared here: their names come from BareWire.Abstractions' DelayedRedeliveryHeaders, and their
+    // values are written only by the transport, through InMemoryHeaderSet.CreateDelayedRedeliveryCopy.
+
     /// <summary>The message identifier: the publisher's non-empty value, or one generated per publish.</summary>
     internal const string MessageId = "message-id";
 

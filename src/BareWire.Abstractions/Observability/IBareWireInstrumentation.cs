@@ -153,6 +153,53 @@ public interface IBareWireInstrumentation
     void RecordPublishIntercepted(string endpoint, string messageType) { }
 
     /// <summary>
+    /// Records a message scheduled for delayed redelivery at the given level.
+    /// </summary>
+    /// <param name="endpoint">The receive endpoint or queue name.</param>
+    /// <param name="messageType">The fully-qualified or short message type name.</param>
+    /// <param name="level">The one-based delayed redelivery level the message was scheduled for.</param>
+    /// <param name="errorType">The exception type name that triggered the redelivery.</param>
+    /// <remarks>
+    /// Default interface member (a no-op) so that adding this member is not a breaking change for
+    /// external implementations of <see cref="IBareWireInstrumentation"/>.
+    /// </remarks>
+    void RecordDelayedRedelivery(string endpoint, string messageType, int level, string errorType) { }
+
+    /// <summary>
+    /// Records a message whose delayed redelivery levels were all used up.
+    /// </summary>
+    /// <param name="endpoint">The receive endpoint or queue name.</param>
+    /// <param name="messageType">The fully-qualified or short message type name.</param>
+    /// <param name="errorType">The exception type name of the last failure.</param>
+    /// <remarks>
+    /// Default interface member (a no-op) so that adding this member is not a breaking change for
+    /// external implementations of <see cref="IBareWireInstrumentation"/>.
+    /// </remarks>
+    void RecordDelayedRedeliveryExhausted(string endpoint, string messageType, string errorType) { }
+
+    /// <summary>
+    /// Records a failed attempt to schedule a delayed redelivery.
+    /// </summary>
+    /// <param name="endpoint">The receive endpoint or queue name.</param>
+    /// <param name="reason">A short, low-cardinality reason for the failure (for example <c>timeout</c>).</param>
+    /// <remarks>
+    /// Default interface member (a no-op) so that adding this member is not a breaking change for
+    /// external implementations of <see cref="IBareWireInstrumentation"/>.
+    /// </remarks>
+    void RecordDelayedRedeliveryFailed(string endpoint, string reason) { }
+
+    /// <summary>
+    /// Records a message that was deferred to a later delayed redelivery level instead of being processed.
+    /// </summary>
+    /// <param name="endpoint">The receive endpoint or queue name.</param>
+    /// <param name="reason">A short, low-cardinality reason for the deferral (for example <c>inbox_claim_active</c>).</param>
+    /// <remarks>
+    /// Default interface member (a no-op) so that adding this member is not a breaking change for
+    /// external implementations of <see cref="IBareWireInstrumentation"/>.
+    /// </remarks>
+    void RecordDelayedRedeliveryDeferred(string endpoint, string reason) { }
+
+    /// <summary>
     /// Injects the W3C trace context (<c>traceparent</c>, <c>tracestate</c>) and any <c>baggage</c> items
     /// from the given <see cref="Activity"/> into the provided outbound message headers dictionary.
     /// Safe to call with a <see langword="null"/> activity — writes nothing in that case.

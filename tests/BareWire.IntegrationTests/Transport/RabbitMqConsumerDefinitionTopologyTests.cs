@@ -291,9 +291,9 @@ public sealed class RabbitMqConsumerDefinitionTopologyTests(AspireFixture fixtur
                 {
                     t.DeclareExchange(exchange, ExchangeType.Topic, durable: false, autoDelete: false);
                     t.DeclareExchange(dlx, ExchangeType.Direct, durable: false, autoDelete: false);
-                    t.DeclareQueue(dlq, durable: false, autoDelete: false);
+                    t.DeclareQueue(dlq, durable: true, autoDelete: false);
                     t.BindExchangeToQueue(dlx, dlq, routingKey: dlq);
-                    t.DeclareQueue(srcQueue, durable: false, autoDelete: false,
+                    t.DeclareQueue(srcQueue, durable: true, autoDelete: false,
                         configure: q => q.DeadLetterExchange(dlx).DeadLetterRoutingKey(dlq));
                     t.BindExchangeToQueue(exchange, srcQueue, routingKey: "#");
                 });
@@ -371,7 +371,7 @@ public sealed class RabbitMqConsumerDefinitionTopologyTests(AspireFixture fixtur
                 rmq.ReceiveEndpoint(optInQueue, e =>
                     // Opt-in helper: declares exchange + queue + binding via the transport seam (19.10).
                     e.Consumer<DefTopologyConsumer, DefTopologyEvent>(c =>
-                        c.DeclareTopology(exchange, optInQueue, bindingKey, ExchangeType.Topic, durable: false)));
+                        c.DeclareTopology(exchange, optInQueue, bindingKey, ExchangeType.Topic)));
             },
             cts.Token);
 
@@ -464,7 +464,7 @@ public sealed class RabbitMqConsumerDefinitionTopologyTests(AspireFixture fixtur
                 rmq.ConfigureTopology(t =>
                 {
                     t.DeclareExchange(exchange, ExchangeType.Topic, durable: false, autoDelete: false);
-                    t.DeclareQueue(queue, durable: false, autoDelete: false);
+                    t.DeclareQueue(queue, durable: true, autoDelete: false);
                     t.BindExchangeToQueue(exchange, queue, routingKey: "orders.audit.*");
                 });
 

@@ -34,6 +34,12 @@ internal sealed class InMemoryEndpointConfiguration : IReceiveEndpointConfigurat
     /// </summary>
     internal IReadOnlyList<TopologyDeclaration> ConsumerTopologyFragments => _consumerTopologyFragments;
 
+    /// <summary>
+    /// Gets the delegate captured by <see cref="UseDelayedRedelivery"/>, or <see langword="null"/> when the
+    /// feature was not enabled on this endpoint. The delegate is stored verbatim and run later by the core bus.
+    /// </summary>
+    internal Action<IDelayedRedeliveryConfigurator>? ConfigureDelayedRedelivery { get; private set; }
+
     internal Type? SerializerOverrideType { get; private set; }
     internal Type? DeserializerOverrideType { get; private set; }
 
@@ -136,6 +142,13 @@ internal sealed class InMemoryEndpointConfiguration : IReceiveEndpointConfigurat
     public void UseDeserializer<TDeserializer>() where TDeserializer : class, IMessageDeserializer
     {
         DeserializerOverrideType = typeof(TDeserializer);
+    }
+
+    /// <inheritdoc />
+    public void UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        ConfigureDelayedRedelivery = configure;
     }
 
     /// <inheritdoc />

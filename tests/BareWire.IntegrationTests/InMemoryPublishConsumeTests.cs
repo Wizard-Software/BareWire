@@ -162,11 +162,14 @@ public sealed class InMemoryPublishConsumeTests : IAsyncDisposable
         results[0].IsConfirmed.Should().BeTrue();
         results[1].IsConfirmed.Should().BeTrue();
 
-        // Act — consume from "orders" endpoint
+        // Act — consume from "orders" endpoint. Each delivery is acked before leaving the loop: disposing a
+        // consume with an unsettled delivery waits up to the settlement budget (5 s) before requeueing it,
+        // which would use up this test's whole timeout before the second endpoint is read.
         InboundMessage? ordersReceived = null;
         await foreach (InboundMessage msg in adapter.ConsumeAsync("orders", flowControl, cts.Token))
         {
             ordersReceived = msg;
+            await adapter.SettleAsync(SettlementAction.Ack, msg, cts.Token);
             break;
         }
 
@@ -175,6 +178,7 @@ public sealed class InMemoryPublishConsumeTests : IAsyncDisposable
         await foreach (InboundMessage msg in adapter.ConsumeAsync("payments", flowControl, cts.Token))
         {
             paymentsReceived = msg;
+            await adapter.SettleAsync(SettlementAction.Ack, msg, cts.Token);
             break;
         }
 

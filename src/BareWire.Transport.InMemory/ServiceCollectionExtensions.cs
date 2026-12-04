@@ -83,6 +83,27 @@ public static class ServiceCollectionExtensions
     public static IServiceCollection AddBareWireInMemory(
         this IServiceCollection services,
         Action<IInMemoryConfigurator> configure)
+        => ServiceCollectionExtensions.AddBareWireInMemory(services, configure, delayedRedeliveryTimeProvider: null);
+
+    /// <summary>
+    /// Registers the in-memory transport exactly like the public overload, additionally letting a test host
+    /// drive the delayed-redelivery timers with its own <see cref="TimeProvider"/>. The clock reaches only the
+    /// delayed-redelivery scheduler; drain polling, settlement budgets and the other timers keep the default clock.
+    /// </summary>
+    /// <remarks>
+    /// Deliberately a plain static method (not an extension) so it never competes with the public overload
+    /// during overload resolution; callers invoke it fully qualified.
+    /// </remarks>
+    /// <param name="services">The <see cref="IServiceCollection"/> to register services into.</param>
+    /// <param name="configure">A delegate that configures the in-memory transport.</param>
+    /// <param name="delayedRedeliveryTimeProvider">
+    /// The clock for delayed-redelivery timers, or <see langword="null"/> to use the adapter's default.
+    /// </param>
+    /// <returns>The same <see cref="IServiceCollection"/> to allow chaining.</returns>
+    internal static IServiceCollection AddBareWireInMemory(
+        IServiceCollection services,
+        Action<IInMemoryConfigurator> configure,
+        TimeProvider? delayedRedeliveryTimeProvider)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configure);
@@ -118,6 +139,7 @@ public static class ServiceCollectionExtensions
         var configurator = new InMemoryConfigurator();
         configure(configurator);
         InMemoryTransportOptions options = configurator.Build();
+        options.DelayedRedeliveryTimeProvider = delayedRedeliveryTimeProvider;
 
         services.TryAddSingleton(options);
 
@@ -180,6 +202,7 @@ public static class ServiceCollectionExtensions
                 PrefetchCount = e.PrefetchCount,
                 ConcurrentMessageLimit = e.ConcurrentMessageLimit,
                 Ordering = e.Ordering,
+                ConfigureDelayedRedelivery = e.ConfigureDelayedRedelivery,
                 Consumers = e.ConsumerRegistrations,
                 RawConsumers = e.RawConsumerTypes,
                 SagaTypes = e.SagaTypes,

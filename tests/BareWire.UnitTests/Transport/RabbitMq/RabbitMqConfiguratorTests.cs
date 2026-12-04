@@ -96,7 +96,7 @@ public sealed class RabbitMqConfiguratorTests
         // Assert
         BareWireConfigurationException ex = act.Should().Throw<BareWireConfigurationException>().Which;
         ex.OptionName.Should().Be("Host");
-        ex.OptionValue.Should().Be("http://localhost:5672/");
+        ex.OptionValue.Should().BeNull();
     }
 
     // ── Host_WithCredentials ──────────────────────────────────────────────────

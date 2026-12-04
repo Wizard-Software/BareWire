@@ -31,7 +31,12 @@ public static class ConsumerConfiguratorTopologyExtensions
     /// <param name="queue">The queue to declare. Must not be <see langword="null"/> or empty.</param>
     /// <param name="bindingKey">The AMQP binding routing-key (broker-side). Must not be <see langword="null"/>.</param>
     /// <param name="exchangeType">The exchange type to declare. Defaults to <see cref="ExchangeType.Topic"/>.</param>
-    /// <param name="durable">Whether the declared exchange and queue survive a broker restart. Defaults to <see langword="true"/>.</param>
+    /// <param name="durable">
+    /// Whether the declared exchange and queue survive a broker restart. Defaults to <see langword="true"/>.
+    /// RabbitMQ 4.3 and later reject a non-durable, non-exclusive queue by default, so
+    /// <see langword="false"/> makes topology deployment fail unless the broker permits the deprecated
+    /// <c>transient_nonexcl_queues</c> feature.
+    /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="configurator"/> or <paramref name="bindingKey"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="exchange"/> or <paramref name="queue"/> is empty.</exception>
     /// <exception cref="InvalidOperationException">The configurator is a foreign implementation not produced by this transport.</exception>

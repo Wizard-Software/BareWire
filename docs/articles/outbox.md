@@ -61,9 +61,11 @@ app.MapPost("/transfers", async (
 
 ## Inbox Deduplication
 
-The `TransactionalOutboxMiddleware` automatically deduplicates messages on the consumer side using a two-phase lock mechanism. The composite inbox key is `(MessageId, ConsumerType)` — the same message can be processed by different consumers independently, but the same consumer will never process it twice.
+The `TransactionalOutboxMiddleware` automatically deduplicates messages on the consumer side using a two-phase lock mechanism. The composite inbox key is `(MessageId, ConsumerType)`, where `ConsumerType` is the receive endpoint name — the same message is processed once per endpoint, and independently on different endpoints. The entry is marked processed only after every consumer of the delivery succeeds, so a redelivered copy runs all consumers of the endpoint again.
 
 > See: [Inbox Deduplication](inbox.md) for full details on configuration, composite keys, and multi-consumer patterns
+
+When an endpoint uses `UseDelayedRedelivery`, each delayed redelivery level must be at least `InboxLockTimeout + max(5 s, 10 %)` (35 s with the defaults) and the schedule total must stay below `InboxRetention`; otherwise bus start fails with `BareWireConfigurationException`. Keep the schedule well below `InboxRetention`, and keep `InboxLockTimeout` above the longest consumer run time including in-process retries, or the message may be processed twice. See also: [Delayed Redelivery](delayed-redelivery.md).
 
 ## Consumer Business Writes: Single-Commit vs 2PC
 

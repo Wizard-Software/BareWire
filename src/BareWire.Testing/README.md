@@ -64,6 +64,12 @@ real serializer for specific message types via `configure`'s `MapSerializer<,>()
 inspect the outbound body. The harness's default deserializer throws `NotSupportedException` instead of
 returning `null`, so an inbound message can never reach a consumer as a silent `null`.
 
+The decorator around the transport also passes delayed redelivery (`IDelayedRedeliveryTransport`) through to
+the in-memory transport, so a consumer configured with `UseDelayedRedelivery(...)` behaves in a test the way it
+does in production. A pending redelivery copy holds its queue's slot, so stopping the harness while a copy is
+still pending waits the full `DrainTimeout`: a test should advance the clock past the delay or shorten
+`DrainTimeout`.
+
 Disposing the harness stops the bus the same way a production shutdown does: it waits for in-flight
 work to settle before consumer loops are cancelled, bounded by the configured drain timeout (10 seconds
 by default). A test that leaves an active consumer with a non-empty queue at the point of disposal can

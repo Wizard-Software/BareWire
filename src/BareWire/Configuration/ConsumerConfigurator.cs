@@ -33,6 +33,7 @@ internal sealed class ConsumerConfigurator<TConsumer, TMessage> : IConsumerConfi
     private bool _acceptUntyped;
     private bool _useMassTransitEnvelope;
     private Action<IRetryConfigurator>? _configureRetry;
+    private Action<IDelayedRedeliveryConfigurator>? _configureDelayedRedelivery;
     private int? _prefetchCount;
     private int? _concurrentMessageLimit;
 
@@ -75,6 +76,19 @@ internal sealed class ConsumerConfigurator<TConsumer, TMessage> : IConsumerConfi
     }
 
     /// <summary>
+    /// Captures deferred configuration of this consumer's delayed redelivery override as a delegate over the
+    /// public <see cref="IDelayedRedeliveryConfigurator"/> fluent contract. The delegate is stored verbatim and
+    /// is NOT run here; it flows into <see cref="ConsumerRegistration.ConfigureDelayedRedelivery"/> and is
+    /// materialized at startup. Last call wins.
+    /// </summary>
+    /// <param name="configure">The delayed-redelivery configuration delegate. Must not be <see langword="null"/>.</param>
+    public void UseDelayedRedelivery(Action<IDelayedRedeliveryConfigurator> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        _configureDelayedRedelivery = configure;
+    }
+
+    /// <summary>
     /// Sets the endpoint-level prefetch limit — the maximum number of unacknowledged messages the broker may
     /// deliver to this consumer before waiting for settlement. Bounds validation happens here, at
     /// materialization time (not on <see cref="ConsumerRegistration"/>). Last call wins.
@@ -114,7 +128,10 @@ internal sealed class ConsumerConfigurator<TConsumer, TMessage> : IConsumerConfi
             _useMassTransitEnvelope,
             _configureRetry,
             _prefetchCount,
-            _concurrentMessageLimit);
+            _concurrentMessageLimit)
+        {
+            ConfigureDelayedRedelivery = _configureDelayedRedelivery,
+        };
 
     private void AddDistinct(string routingKey)
     {

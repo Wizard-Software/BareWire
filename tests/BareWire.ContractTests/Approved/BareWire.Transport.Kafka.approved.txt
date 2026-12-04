@@ -1,0 +1,33 @@
+namespace BareWire.Transport.Kafka.Configuration
+{
+    public interface IKafkaConfigurator
+    {
+        void BootstrapServers(string bootstrapServers);
+        void ConfigureRetryDlq(System.Action<BareWire.Transport.Kafka.Configuration.IKafkaRetryDlqConfigurator> configure);
+        void ConsumerAutoOffsetReset(Confluent.Kafka.AutoOffsetReset autoOffsetReset);
+        void ConsumerGroup(string groupId);
+        void ConsumerPartitionAssignmentStrategy(BareWire.Transport.Kafka.KafkaPartitionAssignmentStrategy strategy);
+        void ReceiveEndpoint(string topicName, System.Action<BareWire.Abstractions.Configuration.IReceiveEndpointConfigurator> configure);
+    }
+    public interface IKafkaRetryDlqConfigurator
+    {
+        void Backoff(System.TimeSpan baseDelay, double multiplier, System.TimeSpan maxDelay);
+        void DlqTopicSuffix(string suffix);
+        void Enable();
+        void MaxRetries(int maxRetries);
+        void RetryTopicSuffix(string suffix);
+    }
+}
+namespace BareWire.Transport.Kafka
+{
+    public enum KafkaPartitionAssignmentStrategy
+    {
+        Range = 0,
+        RoundRobin = 1,
+        CooperativeSticky = 2,
+    }
+    public static class ServiceCollectionExtensions
+    {
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddBareWireKafka(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, System.Action<BareWire.Transport.Kafka.Configuration.IKafkaConfigurator> configure) { }
+    }
+}

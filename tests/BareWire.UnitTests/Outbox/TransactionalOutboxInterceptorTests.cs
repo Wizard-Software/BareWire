@@ -92,7 +92,7 @@ public sealed class TransactionalOutboxInterceptorTests
         IInboxStore inboxStore = Substitute.For<IInboxStore>();
         inboxStore
             .TryLockAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
-            .Returns(ValueTask.FromResult(true));
+            .Returns(ValueTask.FromResult(InboxLockResult.Acquired));
         inboxStore
             .MarkProcessedAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(ValueTask.CompletedTask);

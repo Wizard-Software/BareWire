@@ -1,4 +1,5 @@
 using AwesomeAssertions;
+using BareWire.Outbox;
 using BareWire.Outbox.EntityFramework;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -49,14 +50,14 @@ public sealed class EfCoreInboxStoreDialectTests : IAsyncLifetime
 
         // Fresh insert — a re-lock must NOT be attempted yet.
         bool locked = await store.TryLockAsync(
-            messageId, consumerType, TimeSpan.FromMilliseconds(1), CancellationToken.None);
+            messageId, consumerType, TimeSpan.FromMilliseconds(1), CancellationToken.None) == InboxLockResult.Acquired;
         locked.Should().BeTrue();
         spy.ReLockSqlCallCount.Should().Be(0, "the first lock is a fresh insert, not a re-lock");
 
         await Task.Delay(20); // let the lock expire
 
         bool relocked = await store.TryLockAsync(
-            messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None);
+            messageId, consumerType, TimeSpan.FromMinutes(5), CancellationToken.None) == InboxLockResult.Acquired;
 
         relocked.Should().BeTrue("the expired, unprocessed row must be re-acquirable via the dialect SQL");
         spy.ReLockSqlCallCount.Should().BeGreaterThan(0,

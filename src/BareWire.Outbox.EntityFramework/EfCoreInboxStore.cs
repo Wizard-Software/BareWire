@@ -15,7 +15,7 @@ internal sealed class EfCoreInboxStore : IInboxStore
         _dialect = dialect;
     }
 
-    public async ValueTask<bool> TryLockAsync(
+    public async ValueTask<InboxLockResult> TryLockAsync(
         Guid messageId,
         string consumerType,
         TimeSpan lockTimeout,
@@ -33,7 +33,7 @@ internal sealed class EfCoreInboxStore : IInboxStore
 
         if (rowsAffected > 0)
         {
-            return true; // Lock acquired (fresh insert).
+            return InboxLockResult.Acquired; // Fresh insert.
         }
 
         // Existing entry — re-acquire ONLY if it is expired AND unprocessed.
@@ -57,7 +57,9 @@ internal sealed class EfCoreInboxStore : IInboxStore
                 _dialect.GetReLockSql(messageId, consumerType, now, expiresAt),
                 cancellationToken).ConfigureAwait(false);
 
-            return reLockedRows == 1;
+            return reLockedRows == 1
+                ? InboxLockResult.Acquired
+                : await ClassifyExistingAsync(messageId, consumerType, cancellationToken).ConfigureAwait(false);
         }
 
         // Providers without a matching dialect (e.g. SQLite for tests, or a provider whose dialect
@@ -72,19 +74,57 @@ internal sealed class EfCoreInboxStore : IInboxStore
                 cancellationToken)
             .ConfigureAwait(false);
 
-        if (existing is null || existing.ExpiresAt >= now || existing.ProcessedAt is not null)
+        if (existing is null)
         {
-            return false; // Not expired, already processed, or missing — duplicate.
+            return InboxLockResult.ActiveClaim; // Vanished concurrently (cleanup) — not lockable now.
         }
 
-        await _dbContext.Set<InboxMessage>()
-            .Where(m => m.MessageId == messageId && m.ConsumerType == consumerType)
+        if (existing.ProcessedAt is not null)
+        {
+            return InboxLockResult.Processed; // Processed takes precedence over any claim.
+        }
+
+        if (existing.ExpiresAt > now)
+        {
+            return InboxLockResult.ActiveClaim;
+        }
+
+        // Compare-and-swap on the observed ExpiresAt: the read above established
+        // ProcessedAt == null && ExpiresAt <= now, so matching the same ExpiresAt value (and
+        // ProcessedAt still null) realizes that predicate atomically — it hits only if nobody
+        // changed the row in between. Ordinal DateTimeOffset comparisons are not translated by
+        // SQLite, hence equality. This relies on the library's own stored DateTimeOffset format:
+        // rows written in another format never match and are classified ActiveClaim (fail closed).
+        DateTimeOffset observedExpiresAt = existing.ExpiresAt;
+        int updated = await _dbContext.Set<InboxMessage>()
+            .Where(m => m.MessageId == messageId
+                && m.ConsumerType == consumerType
+                && m.ProcessedAt == null
+                && m.ExpiresAt == observedExpiresAt)
             .ExecuteUpdateAsync(
                 s => s.SetProperty(m => m.ExpiresAt, expiresAt),
                 cancellationToken)
             .ConfigureAwait(false);
 
-        return true;
+        return updated == 1
+            ? InboxLockResult.Acquired
+            : await ClassifyExistingAsync(messageId, consumerType, cancellationToken).ConfigureAwait(false);
+    }
+
+    // Processed -> Processed; anything else (active claim, lost race, vanished row) -> ActiveClaim.
+    private async ValueTask<InboxLockResult> ClassifyExistingAsync(
+        Guid messageId,
+        string consumerType,
+        CancellationToken cancellationToken)
+    {
+        bool processed = await _dbContext.Set<InboxMessage>()
+            .AsNoTracking()
+            .AnyAsync(
+                m => m.MessageId == messageId && m.ConsumerType == consumerType && m.ProcessedAt != null,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        return processed ? InboxLockResult.Processed : InboxLockResult.ActiveClaim;
     }
 
     public async ValueTask MarkProcessedAsync(

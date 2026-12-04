@@ -18,6 +18,7 @@ internal sealed class InMemoryTransportOptions
     // The largest due time an ITimer accepts (0xFFFFFFFE ms, about 49.7 days); a longer DeferDelay would
     // make the deferral timer throw after the pending redelivery was already created.
     internal static readonly TimeSpan MaxDeferDelay = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+    internal const int DefaultMaxPendingDelayedRedeliveries = 1024;
 
     public int QueueCapacity { get; set; } = DefaultQueueCapacity;
 
@@ -39,6 +40,20 @@ internal sealed class InMemoryTransportOptions
     public bool DeferEnabled { get; set; }
 
     public TimeSpan DeferDelay { get; set; } = DefaultDeferDelay;
+
+    /// <summary>
+    /// Gets or sets the most delayed redeliveries (second-level retries) that may be pending at once, shared
+    /// by every endpoint of the adapter. A redelivery requested while the limit is reached waits for a free
+    /// place. Must be greater than zero. Internal: there is no public option for it.
+    /// </summary>
+    internal int MaxPendingDelayedRedeliveries { get; set; } = DefaultMaxPendingDelayedRedeliveries;
+
+    /// <summary>
+    /// Gets or sets the clock of the delayed-redelivery scheduler ONLY; draining, the settlement budget, the
+    /// message scheduler and <c>Defer</c> keep the adapter's own clock. Never resolved from dependency
+    /// injection; set only by the internal <c>AddBareWireInMemory</c> overload that test harnesses use.
+    /// </summary>
+    internal TimeProvider? DelayedRedeliveryTimeProvider { get; set; }
 
     public string? DefaultExchange { get; set; }
 
@@ -147,6 +162,14 @@ internal sealed class InMemoryTransportOptions
                             "(deferred redelivery breaks per-key order)");
                 }
             }
+        }
+
+        if (MaxPendingDelayedRedeliveries <= 0)
+        {
+            throw new BareWireConfigurationException(
+                optionName: nameof(MaxPendingDelayedRedeliveries),
+                optionValue: MaxPendingDelayedRedeliveries.ToString(CultureInfo.InvariantCulture),
+                expectedValue: "a value greater than zero");
         }
 
         if (RouteCacheCapacity <= 0)

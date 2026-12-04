@@ -89,9 +89,11 @@ Action<IRabbitMqConfigurator> configureRabbitMq = rmq =>
             durable: false,
             autoDelete: true);
 
+        // The queue is durable because RabbitMQ 4.3+ rejects non-durable, non-exclusive queues;
+        // autoDelete still removes it once the last consumer disconnects.
         t.DeclareQueue(
             "consumer-routing-keys.shared",
-            durable: false,
+            durable: true,
             autoDelete: true,
             configure: _ => { });
 

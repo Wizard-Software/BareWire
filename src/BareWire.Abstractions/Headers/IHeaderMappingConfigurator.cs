@@ -14,6 +14,11 @@ public interface IHeaderMappingConfigurator
     /// The transport-level header name that carries the correlation identifier
     /// (e.g. <c>"x-correlation-id"</c>).
     /// </param>
+    /// <exception cref="BareWire.Abstractions.Exceptions.BareWireConfigurationException">
+    /// A transport may reserve header names it writes itself and reject them; for example, the RabbitMQ
+    /// transport rejects its delayed redelivery counter headers, <c>BW-Redelivered</c> and <c>BW-RedeliveryCount</c>
+    /// in any letter case.
+    /// </exception>
     void MapCorrelationId(string headerName);
 
     /// <summary>
@@ -23,6 +28,11 @@ public interface IHeaderMappingConfigurator
     /// The transport-level header name that carries the message type discriminator
     /// (e.g. <c>"x-message-type"</c>).
     /// </param>
+    /// <exception cref="BareWire.Abstractions.Exceptions.BareWireConfigurationException">
+    /// A transport may reserve header names it writes itself and reject them; for example, the RabbitMQ
+    /// transport rejects its delayed redelivery counter headers, <c>BW-Redelivered</c> and <c>BW-RedeliveryCount</c>
+    /// in any letter case.
+    /// </exception>
     void MapMessageType(string headerName);
 
     /// <summary>
@@ -30,6 +40,11 @@ public interface IHeaderMappingConfigurator
     /// </summary>
     /// <param name="bareWireHeader">The BareWire canonical header name.</param>
     /// <param name="transportHeader">The corresponding transport-level header name.</param>
+    /// <exception cref="BareWire.Abstractions.Exceptions.BareWireConfigurationException">
+    /// A transport may reserve header names it writes itself and reject them; for example, the RabbitMQ
+    /// transport rejects its delayed redelivery counter headers, <c>BW-Redelivered</c> and <c>BW-RedeliveryCount</c>
+    /// in any letter case.
+    /// </exception>
     void MapHeader(string bareWireHeader, string transportHeader);
 
     /// <summary>
@@ -41,7 +56,9 @@ public interface IHeaderMappingConfigurator
     /// <c>baggage</c> and the MassTransit <c>MT-Activity-Id</c> header are always sent and read, so a trace is
     /// continued across the broker even when unmapped headers are ignored. An explicit mapping of
     /// <c>tracestate</c>, <c>baggage</c> or <c>MT-Activity-Id</c> with <see cref="MapHeader"/> takes precedence
-    /// over that default.
+    /// over that default. A transport may also keep headers it writes and reads itself; for example, the RabbitMQ
+    /// transport always passes its delayed redelivery counter headers through, also when unmapped headers are
+    /// ignored.
     /// </remarks>
     /// <param name="ignore">
     /// <see langword="true"/> to drop unmapped headers (default); <see langword="false"/> to pass

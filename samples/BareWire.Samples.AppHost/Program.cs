@@ -140,4 +140,10 @@ builder.AddProject<Projects.BareWire_Samples_InMemoryModularMonolith>("inmemory-
     .WithReference(rabbitmq)
     .WaitFor(rabbitmq);
 
+// Delayed redelivery sample: in-process retry followed by delayed redelivery levels (2 s / 4 s / 6 s)
+// while a simulated carrier API is down, then dead-lettering. RabbitMQ only — no Postgres.
+builder.AddProject<Projects.BareWire_Samples_DelayedRedelivery>("delayed-redelivery")
+    .WithReference(rabbitmq)
+    .WaitFor(rabbitmq);
+
 builder.Build().Run();

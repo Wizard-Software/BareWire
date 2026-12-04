@@ -226,12 +226,47 @@ underlying channel to insert at the head) — bounded in practice by `MaxRedeliv
 delivery holds its queue's reserved slot for `delay`, then is written back to the same queue with an
 incremented redelivery count — never checked against `MaxRedeliveries`. Without `EnableDefer()`,
 `Defer` always throws `NotSupportedException` and leaves the delivery in flight, settleable with
-another action.
+another action. If arming the timer for a deferred delivery fails, the slot and the buffer are released, the
+failure is logged at `Error` level and counted in the rejected-message metric with the reason `internal_error`,
+and the exception propagates.
 
 `EnableDefer()` is **incompatible with per-key ordering**: a receive endpoint that declares
 `OrderedBy` (with any `TransportAffinity`, including `SingleActiveConsumer`) rejects a deferred
 redelivery from ever reordering its stream, so combining the two throws a configuration exception when
 the transport is registered, before any message is ever consumed.
+
+### Delayed redelivery
+
+The in-memory transport implements second-level (delayed) redelivery, so `UseDelayedRedelivery(...)` works on
+both a receive endpoint and a single consumer, with the same counter and dead-letter semantics as the RabbitMQ
+transport. The transport reports `TransportCapabilities.DelayedRedelivery` unconditionally, and it does not
+depend on `EnableDefer()`.
+
+After the delay a copy of the message is written back to the same queue. While it waits, the copy keeps the
+delivery's reserved slot, so it counts against the queue's `QueueCapacity` and shows up in the queue occupancy
+health figures and in `DrainAsync`. With the default `QueueCapacity` of 1000 the queue limit therefore applies
+before the pending-copy limit does. The copy carries the delayed-redelivery counters
+`BW-DelayedRedeliveryCount` and `BW-DelayedRedeliveryDeferrals`. They are written only by the transport and are
+removed from every publication, so an application cannot forge them. The copy starts with a
+redelivery count of `0`, and a consumer recognizes a redelivered message by `BW-RedeliveryCount > 0`; the
+in-memory transport does not stamp `BW-Redelivered`.
+
+- **Pending limit.** At most 1024 copies can be pending at once. The limit is shared by the whole adapter, that
+  is, by every receive endpoint: when it is full, a redelivery on any endpoint waits for a free place before
+  it takes over the delivery. The wait honors only the cancellation token passed to `RedeliverAsync`, so the
+  caller must pass a token that is cancelled when the endpoint stops. A cancelled wait leaves the original
+  delivery untouched, and the caller settles it with `Requeue`. A full limit is signalled by a throttled
+  `Warning` log entry while a redelivery waits, and by a `delayed-redelivery` entry in the transport health
+  status, reported as `Degraded` from 90% of the limit.
+- **Maximum delay.** `MaxDelay` is about 49.7 days (the timer due-time limit). The bound is inclusive, and a
+  longer delay is rejected with `ArgumentOutOfRangeException`.
+- **Shutdown.** Copies still pending when the transport is disposed are dropped. A pending copy on a consumed
+  queue holds that queue's slot, so stopping the bus can wait up to the full `DrainTimeout`.
+- **Failures.** If arming the timer fails, the copy is rolled back, the slot and buffer are released, the
+  failure is logged at `Error` level and counted with the reason `internal_error`, and the exception propagates;
+  the caller releases nothing. If building the copy fails, the delivery is handed to the `Requeue` path: it goes
+  back to the head of its queue, or to the dead-letter queue once `MaxRedeliveries` is reached, and the exception
+  propagates.
 
 ### Scheduled delivery (saga timeouts)
 
@@ -446,6 +481,8 @@ same way you would size `QueueCapacity`.
 | Pending scheduled message limit | `10,000` | internal — no public option; see "Scheduled delivery (saga timeouts)" above |
 | `DrainTimeout` | `10 s` | must be greater than `TimeSpan.Zero` |
 | `DeferEnabled` / `DeferDelay` | off / `30 s` | when enabled, `DeferDelay` must be greater than `TimeSpan.Zero` and at most about 49.7 days (the timer due-time limit), and no receive endpoint may declare `OrderedBy` (see "Deferred redelivery" above) |
+| Pending delayed redelivery limit | `1024` | internal — no public option; shared by every endpoint of the adapter; see "Delayed redelivery" above |
+| Delayed redelivery `MaxDelay` | about 49.7 days (inclusive) | a longer delay is rejected |
 | `GuaranteedRouting` | off | — |
 | `AutoDeclareEndpointQueues` | off (manual topology) | — |
 | `DefaultExchange` | unset | — |

@@ -56,6 +56,30 @@ internal sealed class BareWireInstrumentation(BareWireMetrics metrics)
     public void RecordPublishIntercepted(string endpoint, string messageType)
         => metrics.RecordPublishIntercepted(endpoint, messageType);
 
+    public void RecordDelayedRedelivery(string endpoint, string messageType, int level, string errorType)
+    {
+        metrics.RecordDelayedRedelivery(endpoint, messageType, level, errorType);
+        DelayedRedeliverySpanAttributes.Annotate(DelayedRedeliverySpanAttributes.Scheduled, reason: null, errorType);
+    }
+
+    public void RecordDelayedRedeliveryExhausted(string endpoint, string messageType, string errorType)
+    {
+        metrics.RecordDelayedRedeliveryExhausted(endpoint, messageType, errorType);
+        DelayedRedeliverySpanAttributes.Annotate(DelayedRedeliverySpanAttributes.Exhausted, reason: null, errorType);
+    }
+
+    public void RecordDelayedRedeliveryFailed(string endpoint, string reason)
+    {
+        metrics.RecordDelayedRedeliveryFailed(endpoint, reason);
+        DelayedRedeliverySpanAttributes.Annotate(DelayedRedeliverySpanAttributes.Failed, reason, errorType: null);
+    }
+
+    public void RecordDelayedRedeliveryDeferred(string endpoint, string reason)
+    {
+        metrics.RecordDelayedRedeliveryDeferred(endpoint, reason);
+        DelayedRedeliverySpanAttributes.Annotate(DelayedRedeliverySpanAttributes.Deferred, reason, errorType: null);
+    }
+
     public void InjectTraceContext(Activity? activity, IDictionary<string, string> headers)
         => TraceContextPropagator.InjectTraceContext(activity, headers);
 

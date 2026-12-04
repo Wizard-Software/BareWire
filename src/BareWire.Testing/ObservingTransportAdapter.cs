@@ -18,7 +18,8 @@ namespace BareWire.Testing;
 /// <para>
 /// This type mirrors exactly the set of optional seams the in-memory transport implements —
 /// <see cref="IGracefulDrainTransport"/>, <see cref="ITransportHealthSource"/>,
-/// <see cref="INativeMessageScheduler"/>, <see cref="IAsyncDisposable"/>, and <see cref="IDisposable"/>.
+/// <see cref="INativeMessageScheduler"/>, <see cref="IDelayedRedeliveryTransport"/>,
+/// <see cref="IAsyncDisposable"/>, and <see cref="IDisposable"/>.
 /// It deliberately does not implement the consumer-channel-manager or durable-park-settlement seams the
 /// in-memory transport does not implement either — adding either here would change what a runtime cast
 /// to that seam resolves to for the bus core, breaking the coordination protocol between the core and
@@ -27,7 +28,7 @@ namespace BareWire.Testing;
 /// </remarks>
 internal sealed class ObservingTransportAdapter
     : ITransportAdapter, IGracefulDrainTransport, ITransportHealthSource, INativeMessageScheduler,
-      IAsyncDisposable, IDisposable
+      IDelayedRedeliveryTransport, IAsyncDisposable, IDisposable
 {
     private int _drainCallCount;
 
@@ -124,6 +125,17 @@ internal sealed class ObservingTransportAdapter
     /// <inheritdoc />
     public Task CancelScheduledAsync(ScheduledMessageToken token, CancellationToken cancellationToken = default)
         => RequireSeam<INativeMessageScheduler>().CancelScheduledAsync(token, cancellationToken);
+
+    /// <inheritdoc />
+    public TimeSpan MaxDelay => RequireSeam<IDelayedRedeliveryTransport>().MaxDelay;
+
+    /// <inheritdoc />
+    public ValueTask RedeliverAsync(
+        InboundMessage message,
+        int level,
+        TimeSpan delay,
+        CancellationToken cancellationToken = default)
+        => RequireSeam<IDelayedRedeliveryTransport>().RedeliverAsync(message, level, delay, cancellationToken);
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()

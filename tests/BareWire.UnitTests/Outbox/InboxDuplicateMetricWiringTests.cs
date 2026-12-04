@@ -107,7 +107,7 @@ public sealed class InboxDuplicateMetricWiringTests : IDisposable
         IInboxStore inboxStore = Substitute.For<IInboxStore>();
         inboxStore
             .TryLockAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
-            .Returns(ValueTask.FromResult(false));
+            .Returns(ValueTask.FromResult(InboxLockResult.ActiveClaim));
 
         var inboxFilter = new InboxFilter(
             inboxStore,

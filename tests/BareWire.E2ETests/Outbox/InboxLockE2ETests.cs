@@ -2,6 +2,7 @@ using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Testing;
 using AwesomeAssertions;
+using BareWire.Outbox;
 using BareWire.Outbox.EntityFramework;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -103,9 +104,10 @@ public sealed class InboxLockE2ETests : IAsyncLifetime
         TimeSpan lockTimeout = TimeSpan.FromSeconds(30);
 
         // Act — concurrent re-lock attempts.
-        bool[] results = await Task.WhenAll(
+        bool[] results = (await Task.WhenAll(
             storeA.TryLockAsync(messageId, consumerType, lockTimeout, CancellationToken.None).AsTask(),
-            storeB.TryLockAsync(messageId, consumerType, lockTimeout, CancellationToken.None).AsTask());
+            storeB.TryLockAsync(messageId, consumerType, lockTimeout, CancellationToken.None).AsTask()))
+            .Select(r => r == InboxLockResult.Acquired).ToArray();
 
         // Assert — exactly one worker may re-acquire the expired lock.
         results.Count(won => won).Should().Be(1,
@@ -135,9 +137,10 @@ public sealed class InboxLockE2ETests : IAsyncLifetime
 
         TimeSpan lockTimeout = TimeSpan.FromSeconds(30);
 
-        bool[] results = await Task.WhenAll(
+        bool[] results = (await Task.WhenAll(
             storeA.TryLockAsync(messageId, consumerType, lockTimeout, CancellationToken.None).AsTask(),
-            storeB.TryLockAsync(messageId, consumerType, lockTimeout, CancellationToken.None).AsTask());
+            storeB.TryLockAsync(messageId, consumerType, lockTimeout, CancellationToken.None).AsTask()))
+            .Select(r => r == InboxLockResult.Acquired).ToArray();
 
         results.Count(won => won).Should().Be(1,
             "a brand-new message may be locked by exactly one worker — the upsert dedup must be atomic");

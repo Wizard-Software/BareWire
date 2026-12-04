@@ -1,4 +1,7 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Text;
+using BareWire.Abstractions.Transport;
 using RabbitMQ.Client;
 
 namespace BareWire.Transport.RabbitMQ;
@@ -12,7 +15,9 @@ namespace BareWire.Transport.RabbitMQ;
 /// <para>
 /// Headers with the reserved <c>BW-</c> prefix are transport-authoritative: they must originate either
 /// from this transport itself or from an AMQP property this mapper maps by default, never from an
-/// arbitrary raw header a publisher put on the wire.
+/// arbitrary raw header a publisher put on the wire. The one deliberate relaxation is the pair of
+/// delayed redelivery counters (<c>BW-DelayedRedeliveryCount</c> and <c>BW-DelayedRedeliveryDeferrals</c>):
+/// they travel on the wire between redelivery cycles, so they may come from the wire and stay untrusted.
 /// </para>
 /// <para>
 /// On outbound, an unmapped <c>BW-</c>-prefixed header is never sent on the wire — the prefix is
@@ -21,11 +26,15 @@ namespace BareWire.Transport.RabbitMQ;
 /// </para>
 /// <para>
 /// On inbound, an unmapped raw <c>BW-</c>-prefixed header is dropped (case-insensitive) without being
-/// logged, with two exceptions compared using an exact, case-sensitive match: the mapping-epoch header
-/// this transport itself stamps directly onto the AMQP headers dictionary, and <c>BW-MessageType</c>
+/// logged, with these exceptions, each compared using an exact, case-sensitive match: the mapping-epoch
+/// header this transport itself stamps directly onto the AMQP headers dictionary; <c>BW-MessageType</c>
 /// when the result does not already carry a message type — that is, when the AMQP <c>Type</c> property
-/// (or a configured <c>MapMessageType</c> source) left it empty. The <c>Type</c> property always wins
-/// over the raw header when both are present.
+/// (or a configured <c>MapMessageType</c> source) left it empty (the <c>Type</c> property always wins over
+/// the raw header when both are present); and the two delayed redelivery counters
+/// <c>BW-DelayedRedeliveryCount</c> and <c>BW-DelayedRedeliveryDeferrals</c>. The counters are kept even when
+/// unmapped headers are ignored, a value longer than <see cref="MaxCounterValueLength"/> characters or of an
+/// unsupported type is dropped, and a kept value stays untrusted: the consumer side clamps it when it reads it.
+/// <c>BW-Redelivered</c> is never accepted from the wire — the consumer stamps it from the broker's own flag.
 /// </para>
 /// <para>
 /// An explicit header mapping configured via <see cref="RabbitMqHeaderMappingConfigurator.MapHeader"/> —
@@ -59,6 +68,20 @@ internal sealed class RabbitMqHeaderMapper
     // The rest of the W3C trace context written by the propagator next to traceparent.
     private const string Tracestate = "tracestate";
     private const string Baggage = "baggage";
+
+    /// <summary>Name of the internal header the consumer stamps from the broker's <c>redelivered</c> flag.</summary>
+    internal const string RedeliveredHeaderName = "BW-Redelivered";
+
+    /// <summary>Value of <see cref="RedeliveredHeaderName"/> when the broker flagged the delivery as redelivered.</summary>
+    internal const string RedeliveredHeaderValue = "true";
+
+    /// <summary>Longest counter value read from the wire (the digit count of <see cref="int.MaxValue"/>).</summary>
+    internal const int MaxCounterValueLength = 10;
+
+    private const int CachedCounterValueCount = 100;
+
+    // "0".."99"; private and never written after construction (the array itself is mutable — do not expose it).
+    private static readonly string[] CachedCounterValues = CreateCachedCounterValues();
 
     private readonly RabbitMqHeaderMappingConfigurator? _config;
 
@@ -175,10 +198,23 @@ internal sealed class RabbitMqHeaderMapper
                     // written regardless of wire casing.
                     result[traceKey] = ConvertHeaderValue(entry.Value);
                 }
-                else if (IsReservedHeader(rawKey) && !IsAcceptedReservedWireHeader(rawKey, result))
+                else if (IsReservedHeader(rawKey))
                 {
-                    // Unmapped reserved BareWire header supplied by the publisher, not stamped by this
-                    // transport — drop it so it cannot masquerade as transport-authoritative metadata.
+                    if (IsDelayedRedeliveryCounterHeader(rawKey))
+                    {
+                        // Kept whatever IgnoreUnmapped says; bounded, still untrusted (clamped by the core parser).
+                        if (TryReadCounterValue(entry.Value, out string? counter))
+                        {
+                            result[rawKey] = counter;
+                        }
+                    }
+                    else if (IsAcceptedReservedWireHeader(rawKey, result) && !ignoreUnmapped)
+                    {
+                        result[rawKey] = ConvertHeaderValue(entry.Value);
+                    }
+
+                    // else: unmapped reserved BareWire header supplied by the publisher, not stamped by this
+                    // transport — dropped so it cannot masquerade as transport-authoritative metadata.
                     // The value is intentionally never decoded here: dropped headers must not pay the
                     // conversion cost.
                 }
@@ -308,6 +344,28 @@ internal sealed class RabbitMqHeaderMapper
         return (props, amqpHeaders);
     }
 
+    /// <summary>
+    /// Maps the headers of a delayed redelivery copy: the regular <see cref="MapOutbound"/> mapping (which never
+    /// sends the counter headers), then stamps the two delayed redelivery counters on the AMQP headers and marks
+    /// the message persistent. Only the transport stamps the counters.
+    /// </summary>
+    /// <param name="bareWireHeaders">The copy headers, typically from <c>DelayedRedeliveryCopyHeaders.Build</c>.</param>
+    /// <param name="level">The delayed redelivery level of the copy; must not be negative.</param>
+    /// <param name="deferrals">The deferral count of the copy; must not be negative.</param>
+    internal (BasicProperties Props, Dictionary<string, object?> Headers) MapOutboundForDelayedRedelivery(
+        IReadOnlyDictionary<string, string> bareWireHeaders,
+        int level,
+        int deferrals)
+    {
+        (BasicProperties props, Dictionary<string, object?> headers) = MapOutbound(bareWireHeaders);
+
+        headers[DelayedRedeliveryHeaders.Count] = CounterHeaderValue(level);
+        headers[DelayedRedeliveryHeaders.Deferrals] = CounterHeaderValue(deferrals);
+        props.DeliveryMode = DeliveryModes.Persistent;
+
+        return (props, headers);
+    }
+
     // Returns the normalized name of a trace header that is passed through 1:1 whatever the IgnoreUnmapped setting
     // (traceparent has its own, earlier inbound branch). Compared case-insensitively.
     private static bool TryGetTraceHeaderKey(
@@ -333,6 +391,111 @@ internal sealed class RabbitMqHeaderMapper
     private static bool IsAcceptedReservedWireHeader(string key, Dictionary<string, string> result) =>
         key.Equals(RabbitMqTransportAdapter.MappingEpochHeaderName, StringComparison.Ordinal) ||
         (key.Equals(BwMessageType, StringComparison.Ordinal) && !result.ContainsKey(BwMessageType));
+
+    /// <summary>
+    /// Returns the header value for a delayed redelivery counter written by the transport itself: a shared
+    /// pre-allocated instance for 0..99, a formatted string otherwise.
+    /// </summary>
+    /// <param name="count">The counter value; must not be negative.</param>
+    internal static object CounterHeaderValue(int count)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        return count < CachedCounterValueCount
+            ? CachedCounterValues[count]
+            : count.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static string[] CreateCachedCounterValues()
+    {
+        var values = new string[CachedCounterValueCount];
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] = i.ToString(CultureInfo.InvariantCulture);
+        }
+
+        return values;
+    }
+
+    // Exact-case comparison: a letter-case variant of a counter name is an ordinary dropped BW-* header.
+    private static bool IsDelayedRedeliveryCounterHeader(string key) =>
+        key.Equals(DelayedRedeliveryHeaders.Count, StringComparison.Ordinal) ||
+        key.Equals(DelayedRedeliveryHeaders.Deferrals, StringComparison.Ordinal);
+
+    // Type checks in this order: string -> byte[] -> ISpanFormattable -> anything else dropped. The stackalloc
+    // lives only here (never inside the MapInbound loop). Returns false (header dropped) when the value is longer
+    // than MaxCounterValueLength (string: chars, byte[]: bytes, ISpanFormattable: formatted chars) or of any other
+    // type (dropped without decoding, no ToString()). A canonical 1-2 digit value (no leading zero, except "0")
+    // maps to the shared cached instance; anything else, e.g. "07", is passed on verbatim as a new string.
+    private static bool TryReadCounterValue(object value, [NotNullWhen(true)] out string? counter)
+    {
+        switch (value)
+        {
+            case string text:
+                counter = text;
+                return text.Length <= MaxCounterValueLength;
+
+            case byte[] bytes:
+                if (bytes.Length > MaxCounterValueLength)
+                {
+                    counter = null;
+                    return false;
+                }
+
+                counter = TryGetCachedBytes(bytes, out string? cachedFromBytes)
+                    ? cachedFromBytes
+                    : Encoding.UTF8.GetString(bytes);
+                return true;
+
+            case ISpanFormattable formattable:
+                Span<char> buffer = stackalloc char[MaxCounterValueLength];
+                if (!formattable.TryFormat(buffer, out int written, default, CultureInfo.InvariantCulture))
+                {
+                    counter = null;
+                    return false;
+                }
+
+                ReadOnlySpan<char> formatted = buffer[..written];
+                counter = TryGetCachedChars(formatted, out string? cachedFromChars)
+                    ? cachedFromChars
+                    : new string(formatted);
+                return true;
+
+            default:
+                counter = null;
+                return false;
+        }
+    }
+
+    // One digit ("0".."9") or two digits with a non-zero first digit ("10".."99") → the shared instance.
+    private static bool TryGetCachedChars(ReadOnlySpan<char> digits, [NotNullWhen(true)] out string? cached)
+    {
+        cached = null;
+        if (digits.Length == 1 && char.IsAsciiDigit(digits[0]))
+        {
+            cached = CachedCounterValues[digits[0] - '0'];
+        }
+        else if (digits.Length == 2 && digits[0] is >= '1' and <= '9' && char.IsAsciiDigit(digits[1]))
+        {
+            cached = CachedCounterValues[((digits[0] - '0') * 10) + (digits[1] - '0')];
+        }
+
+        return cached is not null;
+    }
+
+    private static bool TryGetCachedBytes(ReadOnlySpan<byte> digits, [NotNullWhen(true)] out string? cached)
+    {
+        cached = null;
+        if (digits.Length == 1 && digits[0] is >= (byte)'0' and <= (byte)'9')
+        {
+            cached = CachedCounterValues[digits[0] - '0'];
+        }
+        else if (digits.Length == 2 && digits[0] is >= (byte)'1' and <= (byte)'9' && digits[1] is >= (byte)'0' and <= (byte)'9')
+        {
+            cached = CachedCounterValues[((digits[0] - '0') * 10) + (digits[1] - '0')];
+        }
+
+        return cached is not null;
+    }
 
     private static string? ReadStringHeader(IDictionary<string, object?>? headers, string key)
     {

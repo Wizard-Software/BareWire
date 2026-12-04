@@ -51,21 +51,30 @@ public sealed class EndpointBinding
     public TimeSpan RetryInterval { get; init; } = TimeSpan.Zero;
 
     /// <summary>
-    /// Gets a value indicating whether the underlying queue has a dead-letter exchange configured.
+    /// Gets a value indicating whether the underlying queue declares a dead-letter exchange.
     /// When <see langword="false"/> and a message is NACKed, the message will be permanently lost.
     /// This value is set by the transport based on declared topology and may not reflect
     /// broker-side configuration made outside the application.
     /// </summary>
     /// <remarks>
-    /// Derived from <see cref="DeadLetterExchange"/>: <see langword="true"/> when
-    /// <see cref="DeadLetterExchange"/> is non-null and non-empty. Kept for backward compatibility.
+    /// Derived from <see cref="DeadLetterExchange"/>: <see langword="true"/> when it is a non-empty name, or
+    /// when it is empty (the broker's default exchange) and <see cref="DeadLetterRoutingKey"/> names a queue
+    /// other than <see cref="EndpointName"/>. An empty name without a routing key, or with the endpoint's own
+    /// queue name, would dead-letter the message back into the source queue, so it does not count as
+    /// configured. Kept for backward compatibility.
     /// </remarks>
-    public bool HasDeadLetterExchange => DeadLetterExchange is { Length: > 0 };
+    public bool HasDeadLetterExchange =>
+        DeadLetterExchange is { Length: > 0 }
+        || (DeadLetterExchange is not null
+            && DeadLetterRoutingKey is { Length: > 0 } routingKey
+            && !string.Equals(routingKey, EndpointName, StringComparison.Ordinal));
 
     /// <summary>
     /// Gets the name of the dead-letter exchange configured on the underlying queue via the
     /// <c>x-dead-letter-exchange</c> queue argument, or <see langword="null"/> when no DLX is
-    /// configured. Used by the per-key poison contract (R8.12) to route parked messages durably.
+    /// declared. An empty string is the broker's default exchange: it is a valid, configured DLX that
+    /// routes by <see cref="DeadLetterRoutingKey"/> to the queue of that name. Used by the per-key
+    /// poison contract to route parked messages durably.
     /// </summary>
     public string? DeadLetterExchange { get; init; }
 
@@ -82,6 +91,14 @@ public sealed class EndpointBinding
 
     /// <summary>Gets the optional per-endpoint deserializer type override. Null means use global.</summary>
     public Type? DeserializerOverrideType { get; init; }
+
+    /// <summary>
+    /// Gets the optional, default-off (<see langword="null"/>) deferred configuration of delayed redelivery
+    /// (second-level retry) for this endpoint, expressed as an <see cref="Action{T}"/> over the public
+    /// <see cref="IDelayedRedeliveryConfigurator"/> fluent contract. <see langword="null"/> means the feature
+    /// is off for this endpoint. The core materializes the delegate at startup.
+    /// </summary>
+    public Action<IDelayedRedeliveryConfigurator>? ConfigureDelayedRedelivery { get; init; }
 
     /// <summary>
     /// Creates a copy of this <see cref="EndpointBinding"/> with <see cref="Consumers"/> replaced by
@@ -107,6 +124,7 @@ public sealed class EndpointBinding
         DeadLetterRoutingKey = DeadLetterRoutingKey,
         SerializerOverrideType = SerializerOverrideType,
         DeserializerOverrideType = DeserializerOverrideType,
+        ConfigureDelayedRedelivery = ConfigureDelayedRedelivery,
     };
 
     /// <summary>
@@ -147,5 +165,6 @@ public sealed class EndpointBinding
         DeadLetterRoutingKey = DeadLetterRoutingKey,
         SerializerOverrideType = serializerOverrideType,
         DeserializerOverrideType = deserializerOverrideType,
+        ConfigureDelayedRedelivery = ConfigureDelayedRedelivery,
     };
 }

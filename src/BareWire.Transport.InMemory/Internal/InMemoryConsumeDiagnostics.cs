@@ -337,6 +337,110 @@ internal sealed partial class InMemoryConsumeDiagnostics
         "The delivery was dropped instead of being redelivered.")]
     private static partial void LogDeferredRedeliveryFailed(ILogger logger, string queueName, Exception exception);
 
+    private static readonly TimeSpan CapacityLogWindow = TimeSpan.FromSeconds(60);
+
+    private readonly ThrottleState _capacityThrottle = new();
+
+    /// <summary>
+    /// Records that a delayed redelivery was lost inside the scheduler for <paramref name="failure"/>: the
+    /// shared rejected-messages metric with reason <c>internal_error</c> BEFORE the
+    /// <see cref="LogLevel.Error"/> log, never throttled. Runs on the scheduler's timer thread or on the
+    /// caller of <c>TrySchedule</c> while an exception is already in flight, so a throwing metrics listener
+    /// or logging provider is caught and counted instead of propagating. Metadata only — never the
+    /// delivery's body or headers.
+    /// </summary>
+    internal void DelayedRedeliveryFailed(string queueName, DelayedRedeliveryFailure failure, Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(queueName);
+        ArgumentNullException.ThrowIfNull(exception);
+
+        try
+        {
+            _metrics?.RecordQueueRejected("internal_error", queueName);
+        }
+        catch (Exception)
+        {
+            Interlocked.Increment(ref _logFailureCount);
+        }
+
+        try
+        {
+            if (failure == DelayedRedeliveryFailure.ArmingFailed)
+            {
+                LogDelayedRedeliveryArmingFailed(_logger, queueName, exception);
+            }
+            else
+            {
+                LogDelayedRedeliveryCallbackFailed(_logger, queueName, exception);
+            }
+        }
+        catch (Exception)
+        {
+            Interlocked.Increment(ref _logFailureCount);
+        }
+    }
+
+    [LoggerMessage(Level = LogLevel.Error, Message =
+        "Delayed redelivery to in-memory queue '{QueueName}' failed: arming the timer failed; the delivery was dropped.")]
+    private static partial void LogDelayedRedeliveryArmingFailed(ILogger logger, string queueName, Exception exception);
+
+    [LoggerMessage(Level = LogLevel.Error, Message =
+        "Delayed redelivery to in-memory queue '{QueueName}' failed: the redelivery timer callback failed unexpectedly.")]
+    private static partial void LogDelayedRedeliveryCallbackFailed(ILogger logger, string queueName, Exception exception);
+
+    /// <summary>
+    /// Records that preparing a delayed-redelivery copy for <paramref name="queueName"/> failed after the
+    /// delivery was taken over, and the delivery was handed back to the requeue path. A
+    /// <see cref="LogLevel.Warning"/> log only — no rejected-messages metric, because the outcome (requeue
+    /// or dead-letter) is recorded by settlement itself.
+    /// </summary>
+    internal void DelayedRedeliveryReturnedToQueue(string queueName, Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(queueName);
+        ArgumentNullException.ThrowIfNull(exception);
+
+        try
+        {
+            LogDelayedRedeliveryReturnedToQueue(_logger, queueName, exception);
+        }
+        catch (Exception)
+        {
+            Interlocked.Increment(ref _logFailureCount);
+        }
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message =
+        "Delayed redelivery of a message on in-memory queue '{QueueName}': preparing the redelivery copy failed; " +
+        "the delivery was handed to the requeue path (its outcome is recorded by settlement).")]
+    private static partial void LogDelayedRedeliveryReturnedToQueue(ILogger logger, string queueName, Exception exception);
+
+    /// <summary>
+    /// Records that a delayed redelivery had to wait because <paramref name="limit"/> redeliveries are
+    /// already pending. A <see cref="LogLevel.Warning"/> log throttled to one entry per window (reporting
+    /// how many occurrences were suppressed), so a stalled limit never floods the log sink.
+    /// </summary>
+    internal void DelayedRedeliveryCapacityExhausted(int limit)
+    {
+        if (!_capacityThrottle.TryEnterLogWindow(_timeProvider, CapacityLogWindow, out int suppressedCount))
+        {
+            return;
+        }
+
+        try
+        {
+            LogDelayedRedeliveryCapacityExhausted(_logger, limit, suppressedCount);
+        }
+        catch (Exception)
+        {
+            Interlocked.Increment(ref _logFailureCount);
+        }
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message =
+        "In-memory delayed redelivery is waiting for room: the limit of {Limit} pending delayed redeliveries is " +
+        "reached. {SuppressedCount} earlier occurrence(s) were suppressed since the last log entry.")]
+    private static partial void LogDelayedRedeliveryCapacityExhausted(ILogger logger, int limit, int suppressedCount);
+
     private sealed class ThrottleState
     {
         private long _lastLogTicks;

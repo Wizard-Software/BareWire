@@ -24,6 +24,7 @@
     <ProjectReference Include="..\..\src\BareWire.InMemory\BareWire.InMemory.csproj" />
     <ProjectReference Include="..\..\src\BareWire.Saga\BareWire.Saga.csproj" />
     <ProjectReference Include="..\..\src\BareWire.CloudEvents\BareWire.CloudEvents.csproj" />
+    <ProjectReference Include="..\..\src\BareWire.Outbox\BareWire.Outbox.csproj" />
   </ItemGroup>
 
 </Project>

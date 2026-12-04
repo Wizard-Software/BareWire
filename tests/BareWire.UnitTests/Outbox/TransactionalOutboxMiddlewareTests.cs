@@ -48,7 +48,7 @@ public sealed class TransactionalOutboxMiddlewareTests
                 Arg.Any<string>(),
                 Arg.Any<TimeSpan>(),
                 Arg.Any<CancellationToken>())
-            .Returns(ValueTask.FromResult(lockAcquired));
+            .Returns(ValueTask.FromResult(lockAcquired ? InboxLockResult.Acquired : InboxLockResult.ActiveClaim));
 
         inboxStore
             .MarkProcessedAsync(
@@ -91,7 +91,7 @@ public sealed class TransactionalOutboxMiddlewareTests
         IInboxStore inboxStore = Substitute.For<IInboxStore>();
         inboxStore
             .TryLockAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
-            .Returns(ValueTask.FromResult(true));
+            .Returns(ValueTask.FromResult(InboxLockResult.Acquired));
         inboxStore
             .MarkProcessedAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(ValueTask.CompletedTask);

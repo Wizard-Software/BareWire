@@ -334,11 +334,12 @@ Routing, settlement and dead-lettering mirror the RabbitMQ transport: the same e
 | Full dead-letter queue | The dead-letter queue's own overflow policy applies | The new dead-letter is dropped with a `Warning` and a metric; settlement never waits |
 | `Requeue` limit | Classic queues: unlimited; quorum queues: `delivery-limit` | Always limited by `MaxRedeliveries` (20), then dead-lettered or dropped |
 | Dead-letter headers | `x-death` header chain | No `x-death`; the original `BW-Exchange` and `BW-RoutingKey` are kept and the redelivery count resets |
-| `BW-*` headers | Unmapped `BW-*` headers are not sent and are dropped on receive (any letter case); `BW-MessageType` is accepted only when the AMQP `type` property is empty; an explicit header mapping carries a `BW-*` header in both directions | Stripped and stamped authoritatively (`BW-RoutingKey`, `BW-Exchange`); `BW-MessageType` is the exception and passes through |
+| `BW-*` headers | Unmapped `BW-*` headers are not sent and are dropped on receive (any letter case), except the delayed redelivery counters `BW-DelayedRedeliveryCount` and `BW-DelayedRedeliveryDeferrals` (exact letter case); `BW-Redelivered` is stamped from the delivery; `BW-MessageType` is accepted only when the AMQP `type` property is empty; an explicit header mapping carries a `BW-*` header in both directions | Stripped and stamped authoritatively (`BW-RoutingKey`, `BW-Exchange`); `BW-MessageType` is the exception and passes through |
 | Header mapping and allow-listing | Available | Not available; application headers pass through unfiltered |
 | Topology at runtime | Can be declared at any time | Sealed when the bus starts; declaring a different topology later fails. Saga timeouts use the transport's native scheduler instead of runtime delay queues |
 | Unsupported features | — | `Headers` and `ConsistentHash` exchanges, queue arguments such as TTL, `x-max-length`, `x-max-length-bytes` and `x-expires`, and `TransportAffinity.ConsistentHash` fail at startup with a configuration error |
 | Ordering | Single active consumer via a queue argument | `TransportAffinity.SingleActiveConsumer` is honored natively (one runner per queue in the process) |
+| Delayed redelivery | A TTL queue and dead-letter exchange cascade, one queue per level (default), or the experimental `NativeDeliveryTime` strategy, where the broker holds the copy until its delivery time | An in-process timer that writes a copy back to the same queue; the longest delay is about 49.7 days, and pending copies are lost on restart or crash |
 | Message size | `max_message_size` (16 MiB by default in 4.x) | `MaxMessageSize` (16 MiB by default); larger bodies are not confirmed with `reason=oversized` |
 | Isolation between services | Virtual hosts and per-user permissions | None — every module is the same process |
 
@@ -629,3 +630,4 @@ services.
 - [Outbox](outbox.md) and [Inbox](inbox.md)
 - [Saga](saga.md) — scheduled timeouts
 - [Observability](observability.md) — metrics export and health checks
+- [Delayed Redelivery](delayed-redelivery.md) - second-level retry and its limits on this transport

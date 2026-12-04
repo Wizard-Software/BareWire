@@ -64,6 +64,13 @@ internal sealed partial class BareWireBus : IBus
     // retries so a poison batch / sustained outage cannot wedge the bus indefinitely.
     private const int DefaultPublisherMaxSendAttempts = 10;
 
+    // Upper bound for the whole shutdown drain. A transport may wait on broker flow control (for example a
+    // blocked RabbitMQ publish connection) for as long as the caller's token allows, so the drain needs its own
+    // deadline or a stop would never return. Batches still unsent when it passes are logged and abandoned.
+    private static readonly TimeSpan s_defaultShutdownDrainTimeout = TimeSpan.FromSeconds(30);
+
+    private readonly TimeSpan _shutdownDrainTimeout;
+
     internal BareWireBus(
         ITransportAdapter? adapter,
         ISerializerResolver serializerResolver,
@@ -77,7 +84,8 @@ internal sealed partial class BareWireBus : IBus
         IExchangeResolver? exchangeResolver = null,
         TimeSpan? publisherRetryInitialDelay = null,
         int? publisherMaxSendAttempts = null,
-        IOutboundMessageInterceptor? outboundInterceptor = null)
+        IOutboundMessageInterceptor? outboundInterceptor = null,
+        TimeSpan? shutdownDrainTimeout = null)
     {
         // The adapter is intentionally nullable here (15.3 / C1): when no transport is registered,
         // construction must still succeed so that BareWireBusControl.StartAsync can raise the friendly
@@ -106,6 +114,10 @@ internal sealed partial class BareWireBus : IBus
         _publisherMaxSendAttempts = publisherMaxSendAttempts is { } maxAttempts && maxAttempts > 0
             ? maxAttempts
             : DefaultPublisherMaxSendAttempts;
+
+        _shutdownDrainTimeout = shutdownDrainTimeout is { } drain && drain > TimeSpan.Zero
+            ? drain
+            : s_defaultShutdownDrainTimeout;
 
         BusId = Guid.NewGuid();
 
@@ -443,7 +455,11 @@ internal sealed partial class BareWireBus : IBus
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // Graceful shutdown — drain remaining items.
+            // Graceful shutdown — drain remaining items. The whole drain shares one deadline, so a transport that
+            // waits on broker flow control cannot keep the shutdown from returning.
+            using CancellationTokenSource drainCts = new(_shutdownDrainTimeout);
+            CancellationToken drainToken = drainCts.Token;
+
             while (_outgoingChannel.Reader.TryRead(out OutboundMessage? remaining))
             {
                 batch.Add(remaining);
@@ -453,7 +469,7 @@ internal sealed partial class BareWireBus : IBus
                     OutboundMessage[] drainSnapshot = batch.ToArray();
                     try
                     {
-                        await adapter.SendBatchAsync(drainSnapshot, CancellationToken.None).ConfigureAwait(false);
+                        await adapter.SendBatchAsync(drainSnapshot, drainToken).ConfigureAwait(false);
                         DecrementPendingBytes(drainSnapshot);
                     }
                     catch (Exception ex)
@@ -470,7 +486,7 @@ internal sealed partial class BareWireBus : IBus
                 OutboundMessage[] finalSnapshot = batch.ToArray();
                 try
                 {
-                    await adapter.SendBatchAsync(finalSnapshot, CancellationToken.None).ConfigureAwait(false);
+                    await adapter.SendBatchAsync(finalSnapshot, drainToken).ConfigureAwait(false);
                     DecrementPendingBytes(finalSnapshot);
                 }
                 catch (Exception ex)

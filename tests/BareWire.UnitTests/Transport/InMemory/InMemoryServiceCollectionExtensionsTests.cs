@@ -79,12 +79,12 @@ public sealed class InMemoryServiceCollectionExtensionsTests
     }
 
     [Fact]
-    public void AddBareWireInMemory_Registered_ResolvesAdapterWithNativeSchedulingCapability()
+    public void AddBareWireInMemory_Registered_ResolvesAdapterWithNativeSchedulingAndDelayedRedeliveryCapabilities()
     {
         using ServiceProvider sp = Build();
         ITransportAdapter adapter = sp.GetRequiredService<ITransportAdapter>();
         adapter.Should().BeOfType<InMemoryTransportAdapter>();
-        adapter.Capabilities.Should().Be(TransportCapabilities.NativeScheduling);
+        adapter.Capabilities.Should().Be(TransportCapabilities.NativeScheduling | TransportCapabilities.DelayedRedelivery);
         adapter.Should().BeAssignableTo<INativeMessageScheduler>();
         adapter.TransportName.Should().Be("InMemory");
     }

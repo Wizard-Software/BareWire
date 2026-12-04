@@ -90,13 +90,13 @@ Action<IRabbitMqConfigurator> configureRabbitMq = rmq =>
             // Opt-in transport topology (seam): declares the exchange/queue/binding for this
             // consumer only — the default manual-topology behavior is otherwise unchanged.
             // TransferPublisher.cs declares the SAME exchange with identical parameters
-            // (type=topic, durable=false, autoDelete=false); any mismatch causes PRECONDITION_FAILED.
+            // (type=topic, durable=true, autoDelete=false); any mismatch causes PRECONDITION_FAILED.
+            // The helper is durable by default: RabbitMQ 4.3+ rejects non-durable, non-exclusive queues.
             c.DeclareTopology(
                 exchange: "consumer-definition-showcase.exchange",
                 queue: "consumer-definition-showcase.transfers",
                 bindingKey: "transfer.#",
-                exchangeType: ExchangeType.Topic,
-                durable: false));
+                exchangeType: ExchangeType.Topic));
     });
 };
 

@@ -1,13 +1,16 @@
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
 using BareWire.Abstractions;
 using BareWire.Abstractions.Configuration;
 using BareWire.Abstractions.Exceptions;
+using BareWire.Abstractions.Pipeline;
 using BareWire.Abstractions.Saga;
 using BareWire.Abstractions.Serialization;
 using BareWire.Abstractions.Topology;
 using BareWire.Abstractions.Transport;
 using BareWire.Configuration;
+using BareWire.DelayedRedelivery;
 using BareWire.FlowControl;
 using BareWire.Pipeline.Retry;
 using BareWire.Serialization;
@@ -31,6 +34,8 @@ internal sealed partial class BareWireBusControl : IBusControl
     private readonly ILoggerFactory _loggerFactory;
     private readonly IReadOnlyList<ISagaMessageDispatcher> _sagaDispatchers;
     private readonly TimeSpan _drainTimeout;
+    private readonly IReadOnlyList<IDelayedRedeliveryIntervalConstraint> _delayedRedeliveryConstraints;
+    private readonly IReadOnlyList<IMessageMiddleware> _configuredMiddleware;
 
     private readonly object _stateLock = new();
     private readonly List<Task> _consumeTasks = [];
@@ -55,8 +60,11 @@ internal sealed partial class BareWireBusControl : IBusControl
         Abstractions.Observability.IBareWireInstrumentation instrumentation,
         ILoggerFactory loggerFactory,
         IReadOnlyList<ISagaMessageDispatcher> sagaDispatchers,
-        BusShutdownOptions? shutdownOptions = null)
+        BusShutdownOptions? shutdownOptions = null,
+        IReadOnlyList<IDelayedRedeliveryIntervalConstraint>? delayedRedeliveryConstraints = null,
+        IReadOnlyList<IMessageMiddleware>? configuredMiddleware = null)
     {
+        _configuredMiddleware = configuredMiddleware ?? [];
         _bus = bus ?? throw new ArgumentNullException(nameof(bus));
 
         // The adapter is intentionally nullable (15.3 / C1): a missing transport must produce the
@@ -74,6 +82,10 @@ internal sealed partial class BareWireBusControl : IBusControl
         _loggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
         _sagaDispatchers = sagaDispatchers ?? [];
         _drainTimeout = (shutdownOptions ?? new BusShutdownOptions()).DrainTimeout;
+
+        // The null -> [] default exists for tests that construct the control directly. The DI factory always
+        // passes the registered constraints, so a production bus never runs with the constraints silently dropped.
+        _delayedRedeliveryConstraints = delayedRedeliveryConstraints ?? [];
     }
 
     // ── IBusControl ───────────────────────────────────────────────────────────
@@ -91,6 +103,14 @@ internal sealed partial class BareWireBusControl : IBusControl
         // Retry policies are materialized when the receive endpoints are constructed (after the bus is
         // marked started), so an empty or out-of-range retry configuration is validated here, before _started = true.
         ValidateRetryPolicies();
+
+        // Delayed redelivery is validated here, after the retry validation and before the bus is marked started,
+        // so a rejected configuration has no side effects. Startup only. The validated policies are indexed like
+        // _endpointBindings and are the instances the endpoint stage must receive (never materialized again).
+        // Each runner below receives the policy of its own binding (same index), so the endpoint stage works with the
+        // validated instance and the configuration is never materialized a second time.
+        DelayedRedeliveryPolicy?[] delayedRedeliveryPolicies = DelayedRedeliveryStartupValidator.Validate(
+            _endpointBindings, _adapter!, _delayedRedeliveryConstraints, _logger);
 
         // Advisory diagnostic (SEC-13 / ADR-030 §Security): an endpoint that declares AcceptUntyped()
         // without a registered schema-validation middleware exposes a type-less foreign-input trust
@@ -116,6 +136,28 @@ internal sealed partial class BareWireBusControl : IBusControl
 
         LogBusStarting(_logger, _bus.BusId);
 
+        // A transport that prepares broker resources while the bus starts (for example its connections) does it
+        // here, before topology deployment and before any loop runs.
+        if (adapter is ITransportStartHook startHook)
+        {
+            try
+            {
+                // Built inside the try block: a configuration error found here must leave the bus not started too.
+                TransportStartContext startContext = CreateTransportStartContext(delayedRedeliveryPolicies);
+                await startHook.OnBusStartingAsync(startContext, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // A failed start must leave the bus not started, so a later StartAsync can run again.
+                lock (_stateLock)
+                {
+                    _started = false;
+                }
+
+                throw;
+            }
+        }
+
         // Deploy topology (exchanges, queues, bindings) to the broker.
         if (_topology is not null)
         {
@@ -132,8 +174,11 @@ internal sealed partial class BareWireBusControl : IBusControl
 
         // Saga dispatchers are injected via constructor — shared across all endpoints.
         // Each endpoint's ReceiveEndpointRunner filters to only the dispatchers relevant to it.
-        foreach (EndpointBinding binding in _endpointBindings)
+        // Indexed loop: the validated policies are indexed like _endpointBindings, and a binding without any
+        // consumer is skipped below, so a separate counter would drift from the binding index.
+        for (int index = 0; index < _endpointBindings.Count; index++)
         {
+            EndpointBinding binding = _endpointBindings[index];
             if (binding.Consumers.Count == 0
                 && binding.RawConsumers.Count == 0
                 && binding.SagaTypes.Count == 0)
@@ -194,7 +239,9 @@ internal sealed partial class BareWireBusControl : IBusControl
                 _loggerFactory.CreateLogger<ReceiveEndpointRunner>(),
                 _sagaDispatchers,
                 _loggerFactory,
-                mtDeserializer);
+                mtDeserializer,
+                delayedRedeliveryPolicy: delayedRedeliveryPolicies[index],
+                configuredMiddleware: _configuredMiddleware);
 
             _consumeTasks.Add(Task.Run(() => runner.RunAsync(consumeToken), CancellationToken.None));
         }
@@ -352,6 +399,45 @@ internal sealed partial class BareWireBusControl : IBusControl
 
             budget.Token.ThrowIfCancellationRequested();
         }
+    }
+
+    // The policies are indexed like _endpointBindings. A binding without consumers is skipped by the endpoint
+    // start loop, so its delayed redelivery never runs and does not make the start fail fast.
+    private TransportStartContext CreateTransportStartContext(DelayedRedeliveryPolicy?[] policies)
+    {
+        List<string>? endpoints = null;
+        Dictionary<string, IReadOnlyList<TimeSpan>>? schedules = null;
+        for (int index = 0; index < _endpointBindings.Count; index++)
+        {
+            EndpointBinding binding = _endpointBindings[index];
+            if (policies[index] is null
+                || (binding.Consumers.Count == 0 && binding.RawConsumers.Count == 0 && binding.SagaTypes.Count == 0))
+                continue;
+
+            IReadOnlyList<TimeSpan> intervals = policies[index]!.Intervals;
+            schedules ??= new Dictionary<string, IReadOnlyList<TimeSpan>>(StringComparer.Ordinal);
+
+            // One schedule per endpoint name: the transport matches it with the one declaration of that queue, so two
+            // bindings of the same name with different intervals cannot both be validated.
+            if (!schedules.TryAdd(binding.EndpointName, intervals)
+                && !schedules[binding.EndpointName].SequenceEqual(intervals))
+            {
+                throw new BareWireConfigurationException(
+                    optionName: $"{binding.EndpointName}.DelayedRedelivery.Intervals",
+                    optionValue: null,
+                    expectedValue: "one delayed-redelivery schedule per receive endpoint name");
+            }
+
+            (endpoints ??= []).Add(binding.EndpointName);
+        }
+
+        // A context from the bus always carries a non-null schedule map: that is the signal the transport uses to
+        // validate the topology, so the empty case must not be null.
+        IReadOnlyDictionary<string, IReadOnlyList<TimeSpan>> scheduleView = schedules is null
+            ? ReadOnlyDictionary<string, IReadOnlyList<TimeSpan>>.Empty
+            : schedules;
+
+        return new TransportStartContext(endpoints ?? [], _topology, scheduleView);
     }
 
     /// <summary>

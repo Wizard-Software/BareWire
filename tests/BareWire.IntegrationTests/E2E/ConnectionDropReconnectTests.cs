@@ -55,7 +55,7 @@ public sealed class ConnectionDropReconnectTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchangeName, queueName, routingKey: queueName);
         await adapter.DeployTopologyAsync(configurator.Build(), ct);
 
@@ -101,66 +101,42 @@ public sealed class ConnectionDropReconnectTests(AspireFixture fixture)
         throw new InvalidOperationException("The consumption stream ended before a message was delivered.");
     }
 
+    // Aspire resource name of the default RabbitMQ broker (tests/BareWire.AppHost). DCP names the container
+    // "<resource>-<suffix>", so "rmq-" never matches the second broker "rmq44-".
+    private const string RabbitMqResourceName = "rmq";
+
     /// <summary>
-    /// Attempts to force-close all RabbitMQ connections via <c>docker exec rabbitmqctl</c>.
-    /// Returns <see langword="true"/> on success; <see langword="false"/> when Docker or the
-    /// container are unavailable or the command returned a non-zero exit code.
+    /// Attempts to force-close all connections of the RabbitMQ broker this test is connected to via
+    /// <c>docker exec rabbitmqctl</c>. The container is selected by the Aspire resource name of the default
+    /// broker, so another running RabbitMQ container (e.g. the second broker of the same AppHost) is never
+    /// touched; more than one candidate is reported as a skip rather than guessed. The client-facing port is
+    /// an Aspire proxy port and does not identify the container. Returns <see langword="true"/> on success;
+    /// <see langword="false"/> when Docker or the container are unavailable or the command returned a
+    /// non-zero exit code.
     /// </summary>
     private static bool TryCloseAllConnections(out string skipReason)
     {
         skipReason = string.Empty;
 
-        // Step 1: find the RabbitMQ container by image
-        string containerId;
+        // Step 1: find the container of the default broker resource.
+        List<string> candidates;
         try
         {
-            using var findProcess = new Process
+            (int exitCode, string output, string stderr) = RunDocker(
+                ["ps", "--filter", "status=running", "--format", "{{.ID}} {{.Names}}"],
+                timeoutMilliseconds: 10_000);
+
+            if (exitCode != 0)
             {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = "docker",
-                    Arguments = "ps --filter ancestor=rabbitmq --filter status=running --format {{.ID}}",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                },
-            };
-
-            findProcess.Start();
-            containerId = findProcess.StandardOutput.ReadToEnd().Trim();
-            findProcess.WaitForExit(10_000);
-
-            if (findProcess.ExitCode != 0 || string.IsNullOrEmpty(containerId))
-            {
-                // Also try filtering by image name with tag
-                using var findProcess2 = new Process
-                {
-                    StartInfo = new ProcessStartInfo
-                    {
-                        FileName = "docker",
-                        Arguments = "ps --filter ancestor=rabbitmq:management --filter status=running --format {{.ID}}",
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                    },
-                };
-                findProcess2.Start();
-                containerId = findProcess2.StandardOutput.ReadToEnd().Trim();
-                findProcess2.WaitForExit(10_000);
-
-                if (string.IsNullOrEmpty(containerId))
-                {
-                    skipReason =
-                        "No running RabbitMQ container found via 'docker ps' " +
-                        "(filters 'rabbitmq' and 'rabbitmq:management'). " +
-                        "The reconnect test requires Docker with a RabbitMQ container — skipping deterministically.";
-                    return false;
-                }
+                skipReason =
+                    $"'docker ps' returned exit code {exitCode}: {stderr}. " +
+                    "The reconnect test requires Docker with the RabbitMQ container — skipping deterministically.";
+                return false;
             }
+
+            candidates = FindContainersForResource(output, RabbitMqResourceName);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
             skipReason =
                 $"Docker unavailable or threw an exception during 'docker ps': {ex.GetType().Name}: {ex.Message}. " +
@@ -168,38 +144,32 @@ public sealed class ConnectionDropReconnectTests(AspireFixture fixture)
             return false;
         }
 
-        // Take only the first ID (there may be multiple lines if several containers are running)
-        containerId = containerId.Split('\n', StringSplitOptions.RemoveEmptyEntries)[0].Trim();
+        if (candidates.Count != 1)
+        {
+            skipReason =
+                $"Expected exactly one running container of the Aspire resource '{RabbitMqResourceName}', " +
+                $"found {candidates.Count}. Cannot identify the broker under test — skipping deterministically.";
+            return false;
+        }
 
-        // Step 2: execute rabbitmqctl close_all_connections
+        string containerId = candidates[0];
+
+        // Step 2: execute rabbitmqctl close_all_connections inside that container.
         try
         {
-            using var execProcess = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = "docker",
-                    Arguments = $"exec {containerId} rabbitmqctl close_all_connections \"test-reconnect-drop\"",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                },
-            };
+            (int exitCode, _, string stderr) = RunDocker(
+                ["exec", containerId, "rabbitmqctl", "close_all_connections", "test-reconnect-drop"],
+                timeoutMilliseconds: 15_000);
 
-            execProcess.Start();
-            execProcess.WaitForExit(15_000);
-
-            if (execProcess.ExitCode != 0)
+            if (exitCode != 0)
             {
-                string stderr = execProcess.StandardError.ReadToEnd();
                 skipReason =
-                    $"'rabbitmqctl close_all_connections' returned exit code {execProcess.ExitCode}: {stderr}. " +
+                    $"'rabbitmqctl close_all_connections' returned exit code {exitCode}: {stderr}. " +
                     "Cannot force-drop the adapter connection — skipping deterministically.";
                 return false;
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
             skipReason =
                 $"Exception during 'docker exec rabbitmqctl close_all_connections': " +
@@ -209,6 +179,57 @@ public sealed class ConnectionDropReconnectTests(AspireFixture fixture)
         }
 
         return true;
+    }
+
+    // Returns the IDs of containers whose name is "<resource>-<suffix>" in 'docker ps' output of the form
+    // "<id> <name>" per line.
+    private static List<string> FindContainersForResource(string dockerPsOutput, string resourceName)
+    {
+        string prefix = resourceName + "-";
+        var ids = new List<string>();
+        foreach (string line in dockerPsOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string[] parts = line.Trim().Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 2 && parts[1].StartsWith(prefix, StringComparison.Ordinal))
+            {
+                ids.Add(parts[0]);
+            }
+        }
+
+        return ids;
+    }
+
+    // Runs one docker command with an argument list (no shell parsing of a single command string).
+    // A process that does not exit within the timeout is killed and reported with exit code -1.
+    private static (int ExitCode, string StandardOutput, string StandardError) RunDocker(
+        IReadOnlyList<string> arguments,
+        int timeoutMilliseconds)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "docker",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (string argument in arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        using var process = new Process { StartInfo = startInfo };
+        process.Start();
+        Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+        Task<string> stderr = process.StandardError.ReadToEndAsync();
+
+        if (!process.WaitForExit(timeoutMilliseconds))
+        {
+            process.Kill(entireProcessTree: true);
+            return (-1, string.Empty, $"docker {arguments[0]} did not exit within {timeoutMilliseconds} ms");
+        }
+
+        return (process.ExitCode, stdout.GetAwaiter().GetResult(), stderr.GetAwaiter().GetResult());
     }
 
     // ── E2E: Connection drop and automatic reconnect ──────────────────────────

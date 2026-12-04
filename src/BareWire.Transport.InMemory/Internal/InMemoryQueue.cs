@@ -257,19 +257,38 @@ internal sealed class InMemoryQueue
     /// </exception>
     internal void WriteReserved(InMemoryDelivery delivery)
     {
-        ArgumentNullException.ThrowIfNull(delivery);
-
-        if (!_channel.Writer.TryWrite(delivery))
+        if (!TryWriteReserved(delivery))
         {
             throw new InvalidOperationException(
                 $"Queue '{Name}' failed to write a reserved delivery: the channel is at capacity. " +
                 "Every WriteReserved call must be paired with a prior reservation.");
+        }
+    }
+
+    /// <summary>
+    /// Like <see cref="WriteReserved"/>, but reports a rejected write as <see langword="false"/> instead of
+    /// throwing — so a caller can tell "the channel refused the element" (nothing was written) from an
+    /// exception raised AFTER the channel accepted it (for example while dropping a late write on a queue
+    /// that closed concurrently), where the element already belongs to the channel.
+    /// </summary>
+    /// <param name="delivery">The delivery to write. MUST already hold a reserved slot.</param>
+    /// <returns><see langword="true"/> when the channel accepted the delivery; <see langword="false"/> when it was at capacity.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="delivery"/> is <see langword="null"/>.</exception>
+    internal bool TryWriteReserved(InMemoryDelivery delivery)
+    {
+        ArgumentNullException.ThrowIfNull(delivery);
+
+        if (!_channel.Writer.TryWrite(delivery))
+        {
+            return false;
         }
 
         if (Volatile.Read(ref _closed) != 0)
         {
             DropLate();
         }
+
+        return true;
     }
 
     /// <summary>

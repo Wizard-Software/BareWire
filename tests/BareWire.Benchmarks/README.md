@@ -57,6 +57,10 @@ dotnet run --project tests/BareWire.Benchmarks/ -c Release -- --filter '*' --exp
 | `JsonVsMessagePackBenchmarks` | JSON vs MessagePack serialize/deserialize/on-wire size, same object graph, 100 B – 100 KB | MessagePack ~2-5x fewer allocations |
 | `ConsumerEnvelopeDispatchBenchmarks` | Per-consumer MassTransit-envelope deserializer selection (`ReceiveEndpointRunner.ResolverFor`); no-opt-in degradation to the pre-18.5 dispatch path (18.5, ADR-031 D4) | 0 B/op (no-opt-in) |
 | `ConsumerDefinitionDispatchAllocationBenchmarks` | Consumer-definition dispatch WITHOUT any definition opt-in — discovery + `TMessage` inference baked ONCE at start-up (19.6 seam), per-delivery read of baked delegate + precompiled `ConsumerRegistration` fields (19.12) | 0 B/op (no-opt-in) |
+| `DelayedRedeliveryNoRegressionBenchmarks` | Consume + ack through `ReceiveEndpointRunner` with no delayed redelivery stage (sequential and ordered with 4 lanes), RabbitMQ first-delivery header mapping and a fixed CPU noise reference; the same file compiles before and after the delayed redelivery change, for a before/after comparison | allocation equal within 8 B/op, time within 10% |
+| `DelayedRedeliveryStageBenchmarks` | Cost of the delayed redelivery stage on success and failure: `Items` keys (first delivery, redelivered copy, broker requeue), Outbox variants, failure path with and without an `ActivityListener` | stage keys < 256 B/op; with Outbox < 8 B/op |
+| `DelayedRedeliveryRetryStormBenchmarks` | Retry storm: every message fails on all three deliveries over two delay levels, ordered with 4 lanes, copy confirm delay 0 or 2 ms, with and without Outbox | < 768 B per delivery over the failure baseline |
+| `DelayedRedeliveryHeaderMappingBenchmarks` | RabbitMQ inbound header mapping for a first delivery vs a delayed copy with `x-death`, plus the cost of building copy headers | informational |
 
 ## Baseline change: Core-only vs in-memory transport
 
@@ -391,6 +395,25 @@ dotnet run --project tests/BareWire.Benchmarks/ -c Release -- --filter '*Consume
 ```
 
 The `Allocated` column must read `-` / `0 B` for `Dispatch_NoDefinitionOptIn_SettingsRead`.
+
+## Delayed redelivery
+
+Four classes measure the delayed redelivery stage of the receive endpoint. They answer three questions:
+does an endpoint without the stage pay anything, what does the stage cost per message, and how does a retry
+storm behave. Results are in the benchmark report.
+
+```bash
+dotnet run --project tests/BareWire.Benchmarks/ -c Release -- --filter '*DelayedRedelivery*' --exporters json markdown
+```
+
+- `DelayedRedeliveryNoRegressionBenchmarks` uses only types that exist before the change. Copy it into a
+  checkout of the base commit and run the same filter there to compare before and after. `NoiseReference_Fixed`
+  is identical in both trees; a difference above 5% between the two runs means the machine drifted.
+- Runner benchmarks wait for every settlement with a deadline and throw when a count does not match, so a
+  broken measurement shows as `NA` instead of a number.
+- Message ids come from a seeded random generator, so every process sees the same keys and lane assignment.
+- Run BenchmarkDotNet from a checkout that holds exactly one copy of this project. With nested worktrees in
+  the tree, the out-of-process toolchain finds more than one matching project file and reports `NA`.
 
 ## Interpreting Results
 

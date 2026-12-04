@@ -4,11 +4,13 @@ using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
 using BareWire.Abstractions;
 using BareWire.Abstractions.Configuration;
+using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Observability;
 using BareWire.Abstractions.Pipeline;
 using BareWire.Abstractions.Saga;
 using BareWire.Abstractions.Serialization;
 using BareWire.Abstractions.Transport;
+using BareWire.DelayedRedelivery;
 using BareWire.FlowControl;
 using BareWire.Pipeline;
 using BareWire.Pipeline.Retry;
@@ -43,6 +45,33 @@ internal sealed partial class ReceiveEndpointRunner
     private readonly ISagaMessageDispatcher[] _sagaDispatchers;
     private readonly MiddlewareChain _staticChain;
     private readonly bool _hasDiMiddleware;
+
+    // Middleware registered through IBusConfigurator.AddMiddleware<T>(): singletons resolved once by the bus.
+    // Pipeline order per message (outermost first):
+    //   configured middleware (registration order) -> scoped DI middleware -> static chain (Retry -> DLQ, or the
+    //   delayed redelivery variant) -> terminator.
+    // Configured middleware is outermost so it runs once per message, not once per retry attempt, and sees the
+    // message before any DI middleware (e.g. the transactional outbox scope) opens. The composed delegate chain is
+    // built once per TerminatorState (see TerminatorState.ConfiguredPipeline), so it costs nothing per message.
+    private readonly IMessageMiddleware[] _configuredMiddleware;
+
+    // ── Delayed redelivery (second-level retry) ──────────────────────────────────
+    // Null on an endpoint without the feature (no policy, or a policy with zero levels): such an endpoint builds
+    // its chains and runs its settlement exactly as before and never touches anything below.
+    private readonly DelayedRedeliveryStage? _delayedRedeliveryStage;
+
+    // Stage-active runners only: a per-runner terminator state for the sequential path. The [ThreadStatic] instance
+    // is shared by every runner on a thread, and the stage's StageContext/StageFailure outlive an await, so another
+    // runner resuming on the same thread would overwrite them. Null for stage-less runners (they keep the pool).
+    private readonly TerminatorState? _sequentialStageState;
+
+    // Chain for a redelivered copy that runs a single in-process attempt: no endpoint retry. Only set together
+    // with _delayedRedeliveryStage.
+    private readonly MiddlewareChain? _singleAttemptChain;
+
+    // One immutable boxed 'true' shared by every Items key the stage writes: zero boxing per message. It is an
+    // immutable object, not mutable state; readers only test 'is true'.
+    private static readonly object s_boxedTrue = true;
 
     // ── Consume-time routing-key dispatch (ADR-030) ──────────────────────────────
     // Stateless, zero-alloc matcher — a single shared instance is safe because the matcher holds no
@@ -155,8 +184,11 @@ internal sealed partial class ReceiveEndpointRunner
         IReadOnlyList<ISagaMessageDispatcher>? sagaDispatchers = null,
         ILoggerFactory? loggerFactory = null,
         IMessageDeserializer? massTransitEnvelopeDeserializer = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        DelayedRedeliveryPolicy? delayedRedeliveryPolicy = null,
+        IReadOnlyList<IMessageMiddleware>? configuredMiddleware = null)
     {
+        _configuredMiddleware = configuredMiddleware is { Count: > 0 } ? [.. configuredMiddleware] : [];
         _timeProvider = timeProvider ?? TimeProvider.System;
         _binding = binding;
         _adapter = adapter;
@@ -276,15 +308,34 @@ internal sealed partial class ReceiveEndpointRunner
             middlewares.Add(new RetryMiddleware(retryPolicy, retryLogger, instrumentation, retryMessageTypeTag));
         }
 
-        // DeadLetterMiddleware logs the error; re-throws so ReceiveEndpointRunner NACKs.
-        ILogger<DeadLetterMiddleware> dlqLogger = loggerFactory is not null
-            ? loggerFactory.CreateLogger<DeadLetterMiddleware>()
-            : Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance.CreateLogger<DeadLetterMiddleware>();
-        middlewares.Add(new DeadLetterMiddleware(
-            onDeadLetter: static (_, _) => Task.CompletedTask,
-            dlqLogger));
+        if (delayedRedeliveryPolicy is { LevelCount: > 0 })
+        {
+            // Delayed redelivery endpoint: the stage owns the dead-letter log and callback after the pipeline has
+            // failed, so DeadLetterMiddleware is not part of the chain at all (one DLQ log per message, written by
+            // the stage). A redelivered copy that runs a single attempt skips the endpoint retry as well.
+            _delayedRedeliveryStage = CreateDelayedRedeliveryStage(delayedRedeliveryPolicy);
+            _singleAttemptChain = new MiddlewareChain([]);
+            _staticChain = new MiddlewareChain(middlewares);
+        }
+        else
+        {
+            // DeadLetterMiddleware logs the error; re-throws so ReceiveEndpointRunner NACKs.
+            ILogger<DeadLetterMiddleware> dlqLogger = loggerFactory is not null
+                ? loggerFactory.CreateLogger<DeadLetterMiddleware>()
+                : Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance.CreateLogger<DeadLetterMiddleware>();
+            middlewares.Add(new DeadLetterMiddleware(
+                onDeadLetter: static (_, _) => Task.CompletedTask,
+                dlqLogger));
 
-        _staticChain = new MiddlewareChain(middlewares);
+            _staticChain = new MiddlewareChain(middlewares);
+        }
+
+        // A runner whose stage or configured middleware needs per-runner state owns its sequential terminator state;
+        // otherwise the [ThreadStatic] pool is used. See _sequentialStageState.
+        if (_delayedRedeliveryStage is not null || _configuredMiddleware.Length > 0)
+        {
+            _sequentialStageState = new TerminatorState();
+        }
 
         // Probe once at startup to avoid per-message GetServices + ToArray allocation
         // when no DI middleware is registered (the common case).
@@ -292,6 +343,64 @@ internal sealed partial class ReceiveEndpointRunner
         {
             _hasDiMiddleware = probe.ServiceProvider.GetServices<IMessageMiddleware>().Any();
         }
+    }
+
+    /// <summary>Gets the delayed redelivery stage, or <see langword="null"/> when the endpoint has none.</summary>
+    internal DelayedRedeliveryStage? Stage => _delayedRedeliveryStage;
+
+    /// <summary>
+    /// Builds the delayed redelivery stage for an active policy, after checking that the transport can carry it.
+    /// Startup validation rejects the same configurations earlier; this is the programmer-error guard.
+    /// </summary>
+    /// <remarks>
+    /// The dead-letter callback is a no-op today. The consume context it receives belongs to a dependency-injection
+    /// scope that is already disposed when the stage runs, so a future callback must not resolve scoped services.
+    /// The <see cref="IDelayedRedeliveryTransport.MaxDelay"/> property is read only after the interface and the
+    /// capability flag are confirmed, because an adapter that does not support the feature may throw from it.
+    /// </remarks>
+    private DelayedRedeliveryStage CreateDelayedRedeliveryStage(DelayedRedeliveryPolicy policy)
+    {
+        if (_adapter is not IDelayedRedeliveryTransport transport)
+        {
+            throw new ArgumentException(
+                $"Endpoint '{_binding.EndpointName}' enables delayed redelivery, but the transport adapter does not " +
+                $"implement {nameof(IDelayedRedeliveryTransport)}.",
+                nameof(policy));
+        }
+
+        if (!_adapter.Capabilities.HasFlag(TransportCapabilities.DelayedRedelivery))
+        {
+            throw new ArgumentException(
+                $"Endpoint '{_binding.EndpointName}' enables delayed redelivery, but the transport adapter does not " +
+                $"advertise {nameof(TransportCapabilities.DelayedRedelivery)}.",
+                nameof(policy));
+        }
+
+        TimeSpan longestInterval = TimeSpan.Zero;
+        foreach (TimeSpan interval in policy.Intervals)
+        {
+            if (interval > longestInterval)
+            {
+                longestInterval = interval;
+            }
+        }
+
+        if (longestInterval > transport.MaxDelay)
+        {
+            throw new ArgumentException(
+                $"Endpoint '{_binding.EndpointName}' enables delayed redelivery with an interval that exceeds the " +
+                "longest delay the transport can apply.",
+                nameof(policy));
+        }
+
+        return new DelayedRedeliveryStage(
+            policy,
+            transport,
+            _binding.EndpointName,
+            onDeadLetter: static (_, _) => Task.CompletedTask,
+            _logger,
+            _timeProvider,
+            _instrumentation);
     }
 
     internal async Task RunAsync(CancellationToken cancellationToken)
@@ -477,17 +586,29 @@ internal sealed partial class ReceiveEndpointRunner
                 // [ThreadStatic] terminator pool. Fully awaited before the next message is read.
                 // ProcessMessageAsync now returns SettlementOutcome; settlement is performed here
                 // (same semantics as before — byte-for-byte identical to pre-R8.12 behavior).
-                TerminatorState terminatorState = t_terminatorState ??= new TerminatorState();
+                TerminatorState terminatorState = _sequentialStageState ?? (t_terminatorState ??= new TerminatorState());
                 try
                 {
                     SettlementOutcome outcome = await ProcessMessageAsync(
                             message, terminatorState, sequence, bodyLength, cancellationToken)
                         .ConfigureAwait(false);
 
+                    // Delayed redelivery endpoint only: a failed pipeline is settled by the stage, after the scope,
+                    // span and any outbox transaction of the attempt are gone. An endpoint without the stage skips this.
+                    if (_delayedRedeliveryStage is not null)
+                    {
+                        outcome = await ApplyStageAsync(message, terminatorState, outcome, isPoison: false, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
                     // Sequential path: settle immediately (same as pre-R8.12).
                     // Log message-lost warning when NACKing with no DLX configured
                     // (same as pre-R8.12: the message will be permanently lost by the broker).
-                    if (outcome.Action == SettlementAction.Nack && !_binding.HasDeadLetterExchange)
+                    // On a delayed redelivery endpoint a Reject (the republish was unambiguously refused) loses the
+                    // message as well, so it is reported the same way.
+                    if ((outcome.Action == SettlementAction.Nack
+                            || (outcome.Action == SettlementAction.Reject && _delayedRedeliveryStage is not null))
+                        && !_binding.HasDeadLetterExchange)
                     {
                         LogMessageLostNoDlx(_binding.EndpointName, message.MessageId);
                     }
@@ -742,7 +863,7 @@ internal sealed partial class ReceiveEndpointRunner
                 _binding.EndpointName, _binding.EndpointName, msgId, message.Headers);
 
             terminatorState.Reset(this, cancellationToken);
-            NextMiddleware terminator = terminatorState.InvokeAsync;
+            NextMiddleware terminator = terminatorState.Terminator;
 
             // Build MessageContext for the middleware pipeline.
             await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
@@ -768,16 +889,28 @@ internal sealed partial class ReceiveEndpointRunner
             // Build the full pipeline: DI middleware → static chain (Retry → DLQ) → terminator.
             // If no DI middleware is registered (typical case), invoke the static chain directly
             // to avoid per-message delegate allocations.
-            if (diMiddlewares.Length == 0)
+            // An endpoint without the delayed redelivery stage always runs the static chain; one with the stage
+            // may run a shorter chain for a redelivered copy (single in-process attempt).
+            MiddlewareChain chain = _delayedRedeliveryStage is null
+                ? _staticChain
+                : PrepareStageAttempt(message, context, terminatorState);
+
+            if (_configuredMiddleware.Length > 0)
             {
-                // Fast path: no DI middleware registered — no intermediate delegate.
-                await _staticChain.InvokeAsync(context, terminator).ConfigureAwait(false);
+                // Configured (AddMiddleware<T>) middleware runs outermost; the prebuilt pipeline of this terminator
+                // state ends in a step that runs the DI middleware and the chain chosen above.
+                await terminatorState.InvokeConfiguredAsync(context, chain, diMiddlewares).ConfigureAwait(false);
+            }
+            else if (diMiddlewares.Length == 0)
+            {
+                // Fast path: no configured and no DI middleware registered — no intermediate delegate.
+                await chain.InvokeAsync(context, terminator).ConfigureAwait(false);
             }
             else
             {
-                // Wrap DI middleware around the static chain in FIFO order
+                // Wrap DI middleware around the chain in FIFO order
                 // (first registered = outermost = first to execute).
-                NextMiddleware pipeline = WrapDiMiddleware(diMiddlewares, _staticChain, terminator);
+                NextMiddleware pipeline = WrapDiMiddleware(diMiddlewares, chain, terminator);
                 await pipeline(context).ConfigureAwait(false);
             }
 
@@ -823,19 +956,113 @@ internal sealed partial class ReceiveEndpointRunner
                 _binding.EndpointName, messageType, ex.GetType().Name);
             activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
             action = SettlementAction.Nack;
+
+            // Delayed redelivery endpoint: hand the failure to the caller, which settles it through the stage once
+            // this method has returned (the scope, the span and the metric are closed by then).
+            if (_delayedRedeliveryStage is not null)
+            {
+                terminatorState.StageFailure = ex;
+                terminatorState.StageConsumeActivity = activity;
+            }
         }
         finally
         {
             if (activity is not null)
             {
                 // Same "{messageType} process" name the span had when it was started after dispatch; messageType
-                // is still "unknown" when dispatch failed before the type was resolved.
-                activity.DisplayName = $"{messageType} process";
-                activity.Dispose();
+                // is still "unknown" when dispatch failed before the type was resolved. A failing ActivityListener
+                // must never leave this method: the settlement continues and the consume loop keeps running.
+                try
+                {
+                    activity.DisplayName = $"{messageType} process";
+                    activity.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Guid? correlationId =
+                        message.Headers.TryGetValue("correlation-id", out string? rawCorrelationId)
+                        && Guid.TryParse(rawCorrelationId, out Guid parsedCorrelationId)
+                            ? parsedCorrelationId
+                            : null;
+                    LogConsumeActivityStopFailed(_binding.EndpointName, msgId, correlationId, ex.GetType().Name);
+                }
             }
         }
 
         return new SettlementOutcome(action, messageType);
+    }
+
+    /// <summary>
+    /// Delayed redelivery endpoint only: marks the attempt in <see cref="MessageContext.Items"/> before the pipeline
+    /// runs and returns the chain to run. A redelivered copy that must run a single in-process attempt gets the
+    /// chain without the endpoint retry; every other delivery gets the static chain.
+    /// </summary>
+    private MiddlewareChain PrepareStageAttempt(
+        InboundMessage message,
+        MessageContext context,
+        TerminatorState terminatorState)
+    {
+        DelayedRedeliveryStage stage = _delayedRedeliveryStage!;
+
+        // Kept for the stage: it needs the context of the failed attempt for the dead-letter callback.
+        terminatorState.StageContext = context;
+
+        context.Items[WellKnownItemKeys.DelayedRedeliveryActive] = s_boxedTrue;
+        if (RedeliveredDetection.IsRedelivered(message.Headers))
+        {
+            context.Items[WellKnownItemKeys.Redelivered] = s_boxedTrue;
+        }
+
+        if (!stage.UsesSingleAttempt(stage.ReadLevelCount(message.Headers)))
+        {
+            return _staticChain;
+        }
+
+        context.Items[InternalItemKeys.DelayedRedeliverySingleAttempt] = s_boxedTrue;
+        return _singleAttemptChain!;
+    }
+
+    /// <summary>
+    /// Delayed redelivery endpoint only: when the pipeline failed, lets the stage decide the settlement of the
+    /// original message; otherwise returns <paramref name="outcome"/> unchanged. Always clears the failure and the
+    /// context the attempt left in <paramref name="terminatorState"/>.
+    /// </summary>
+    private ValueTask<SettlementOutcome> ApplyStageAsync(
+        InboundMessage message,
+        TerminatorState terminatorState,
+        SettlementOutcome outcome,
+        bool isPoison,
+        CancellationToken cancellationToken)
+    {
+        Exception? failure = terminatorState.StageFailure;
+        MessageContext? context = terminatorState.StageContext;
+        Activity? consumeActivity = terminatorState.StageConsumeActivity;
+        terminatorState.StageFailure = null;
+        terminatorState.StageContext = null;
+        terminatorState.StageConsumeActivity = null;
+
+        return failure is null
+            ? new ValueTask<SettlementOutcome>(outcome)
+            : SettleStageFailureAsync(message, context, failure, outcome, isPoison, consumeActivity, cancellationToken);
+    }
+
+    private async ValueTask<SettlementOutcome> SettleStageFailureAsync(
+        InboundMessage message,
+        MessageContext? context,
+        Exception failure,
+        SettlementOutcome outcome,
+        bool isPoison,
+        Activity? consumeActivity,
+        CancellationToken cancellationToken)
+    {
+        // The stage is total: it always returns a settlement. The endpoint stop token reaches the transport
+        // so a stop never hangs on a republish that waits for capacity.
+        SettlementAction action = await _delayedRedeliveryStage!
+            .SettleFailureAsync(
+                message, context, failure, isPoison, outcome.MessageType, consumeActivity, cancellationToken)
+            .ConfigureAwait(false);
+
+        return outcome with { Action = action };
     }
 
     private async Task<(bool Dispatched, string MessageType)> DispatchMessageAsync(
@@ -961,7 +1188,7 @@ internal sealed partial class ReceiveEndpointRunner
         MessageContext context,
         string messageIdStr,
         CancellationToken cancellationToken) =>
-        _hasAnyConsumerRetry && _consumerRetry[index] is not null
+        _hasAnyConsumerRetry && _consumerRetry[index] is not null && !RunsSingleAttempt(context)
             ? InvokeWithConsumerRetryAsync(index, context, cancellationToken)
             : _invokers[index](
                 _scopeFactory,
@@ -973,6 +1200,16 @@ internal sealed partial class ReceiveEndpointRunner
                 ResolverFor(index),  // D4: per-consumer MT envelope override (task 18.5)
                 _binding.EndpointName,
                 cancellationToken);
+
+    /// <summary>
+    /// Whether this delivery runs a single in-process attempt (a redelivered copy on a delayed redelivery endpoint),
+    /// so the consumer's own retry policy is skipped. Checked only on endpoints with the stage, and without
+    /// allocating the Items dictionary.
+    /// </summary>
+    private bool RunsSingleAttempt(MessageContext context) =>
+        _delayedRedeliveryStage is not null
+        && context.HasItems
+        && context.Items.ContainsKey(InternalItemKeys.DelayedRedeliverySingleAttempt);
 
     /// <summary>
     /// Runs the consumer's own retry policy around the selected invoker. When the policy is exhausted the
@@ -1432,6 +1669,18 @@ internal sealed partial class ReceiveEndpointRunner
         }
     }
 
+    // Runs the scoped DI middleware around the chain, then the chain and the terminator.
+    private static Task RunInnerAsync(
+        MessageContext context,
+        IMessageMiddleware[] diMiddlewares,
+        MiddlewareChain chain,
+        NextMiddleware terminator)
+    {
+        return diMiddlewares.Length == 0
+            ? chain.InvokeAsync(context, terminator)
+            : WrapDiMiddleware(diMiddlewares, chain, terminator)(context);
+    }
+
     private static NextMiddleware WrapDiMiddleware(
         IMessageMiddleware[] diMiddlewares,
         MiddlewareChain staticChain,
@@ -1453,6 +1702,8 @@ internal sealed partial class ReceiveEndpointRunner
     // fully awaited before the next message. The ORDERED path (ADR-026) does NOT use this [ThreadStatic] —
     // parallel lanes would interleave it — and instead gives each lane its own TerminatorState
     // (see OrderedDispatchStage). The default-OFF invariant keeps this field byte-for-byte unchanged.
+    // A runner WITH the delayed redelivery stage does not use it either (see _sequentialStageState): the stage's
+    // per-message fields would be clobbered by other runners resuming on the same thread.
     [ThreadStatic]
     private static TerminatorState? t_terminatorState;
 
@@ -1472,12 +1723,79 @@ internal sealed partial class ReceiveEndpointRunner
         public bool Dispatched;
         public string MessageType = "unknown";
 
+        // Delayed redelivery endpoint only: the failure that left the pipeline and the context of that attempt,
+        // handed from ProcessMessageAsync to its caller, which settles through the stage. Cleared by the caller.
+        public Exception? StageFailure;
+        public MessageContext? StageContext;
+
+        // The already stopped consume span of the failed attempt, read-only input of the stage span (parent + link).
+        // Set together with StageFailure, cleared by ApplyStageAsync; Reset deliberately leaves it alone.
+        public Activity? StageConsumeActivity;
+
+        // Per-message inputs of the innermost step of the configured-middleware pipeline; cleared as soon as it runs.
+        private MiddlewareChain? _innerChain;
+        private IMessageMiddleware[]? _innerDiMiddlewares;
+
+        // Built once for the runner this state is bound to (null when the runner has no configured middleware).
+        private NextMiddleware? _configuredPipeline;
+        private ReceiveEndpointRunner? _pipelineRunner;
+
+        // One cached delegate for the lifetime of this state: no per-message method-group allocation.
+        private readonly NextMiddleware _terminator;
+
+        public TerminatorState()
+        {
+            _terminator = InvokeAsync;
+        }
+
+        public NextMiddleware Terminator => _terminator;
+
         internal void Reset(ReceiveEndpointRunner runner, CancellationToken ct)
         {
+            if (!ReferenceEquals(_pipelineRunner, runner))
+            {
+                _pipelineRunner = runner;
+                _configuredPipeline = runner._configuredMiddleware.Length > 0 ? BuildConfiguredPipeline(runner) : null;
+            }
+
             _runner = runner;
             _ct = ct;
             Dispatched = false;
             MessageType = "unknown";
+        }
+
+        private NextMiddleware BuildConfiguredPipeline(ReceiveEndpointRunner runner)
+        {
+            // Innermost step: scoped DI middleware -> chain -> terminator, using this message's inputs.
+            NextMiddleware next = InvokeInnerAsync;
+            IMessageMiddleware[] configured = runner._configuredMiddleware;
+            for (int i = configured.Length - 1; i >= 0; i--)
+            {
+                IMessageMiddleware middleware = configured[i];
+                NextMiddleware capturedNext = next;
+                next = ctx => middleware.InvokeAsync(ctx, capturedNext);
+            }
+
+            return next;
+        }
+
+        internal Task InvokeConfiguredAsync(
+            MessageContext context,
+            MiddlewareChain chain,
+            IMessageMiddleware[] diMiddlewares)
+        {
+            _innerChain = chain;
+            _innerDiMiddlewares = diMiddlewares;
+            return _configuredPipeline!(context);
+        }
+
+        private Task InvokeInnerAsync(MessageContext ctx)
+        {
+            MiddlewareChain chain = _innerChain!;
+            IMessageMiddleware[] diMiddlewares = _innerDiMiddlewares!;
+            _innerChain = null;
+            _innerDiMiddlewares = null;
+            return RunInnerAsync(ctx, diMiddlewares, chain, _terminator);
         }
 
         public async Task InvokeAsync(MessageContext ctx)
@@ -1690,6 +2008,27 @@ internal sealed partial class ReceiveEndpointRunner
                             SettlementOutcome outcome = await runner.ProcessMessageAsync(
                                     item.Message, _terminatorState, item.ArrivalSequence, item.BodyLength, ct)
                                 .ConfigureAwait(false);
+
+                            // Delayed redelivery endpoint only: the stage settles a failed pipeline here, after the
+                            // attempt's scope and span are gone. A message the poison contract would park on a Nack is
+                            // never cycled through the levels (the stage returns Nack and the contract parks it).
+                            if (runner._delayedRedeliveryStage is not null)
+                            {
+                                bool isPoison = _poisonContract.WouldParkOnNack(item.Message.MessageId);
+                                outcome = await runner.ApplyStageAsync(
+                                        item.Message, _terminatorState, outcome, isPoison, ct)
+                                    .ConfigureAwait(false);
+
+                                // The poison contract and the C3 loop below settle without any message-lost warning
+                                // unless they park, so a stage outcome that loses the message is reported here: a Reject,
+                                // or a Nack the contract would not park, on an endpoint with no dead-letter exchange.
+                                if (!runner._binding.HasDeadLetterExchange
+                                    && (outcome.Action == SettlementAction.Reject
+                                        || (outcome.Action == SettlementAction.Nack && !isPoison)))
+                                {
+                                    runner.LogMessageLostNoDlx(runner._binding.EndpointName, item.Message.MessageId);
+                                }
+                            }
 
                             // Ordered path: delegate settlement + poison contract to PoisonContract.
                             // Returns true = advance (release); false = C3 head retained (do not advance).
@@ -1914,6 +2253,12 @@ internal sealed partial class ReceiveEndpointRunner
     [LoggerMessage(Level = LogLevel.Error,
         Message = "Error processing message {MessageId} on endpoint '{EndpointName}'.")]
     private partial void LogConsumerError(string endpointName, string messageId, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "Stopping the consume activity of message {MessageId} (correlation {CorrelationId}) on endpoint " +
+                  "'{EndpointName}' failed ({ExceptionType}); the settlement continues.")]
+    private partial void LogConsumeActivityStopFailed(
+        string endpointName, Guid messageId, Guid? correlationId, string exceptionType);
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Error settling message {MessageId} on endpoint '{EndpointName}' with action {Action}.")]
