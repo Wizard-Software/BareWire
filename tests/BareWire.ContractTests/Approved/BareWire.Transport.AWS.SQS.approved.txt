@@ -1,0 +1,25 @@
+namespace BareWire.Transport.AWS.SQS.Configuration
+{
+    public interface ISqsConfigurator
+    {
+        void AllowInsecureEndpoint();
+        void ContentBasedDeduplication();
+        void MaxInFlightMessages(int max);
+        void MaxNumberOfMessages(int count);
+        void ReceiveEndpoint(string queueName, System.Action<BareWire.Abstractions.Configuration.IReceiveEndpointConfigurator> configure);
+        void Region(string regionName);
+        void ServiceUrl(string url);
+        void UseDefaultCredentials();
+        void UseExplicitCredentials(string accessKeyId, string secretAccessKey);
+        void UseInstanceProfileCredentials(string? roleName = null);
+        void VisibilityTimeout(System.TimeSpan timeout);
+        void WaitTimeSeconds(int seconds);
+    }
+}
+namespace BareWire.Transport.AWS.SQS
+{
+    public static class ServiceCollectionExtensions
+    {
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddBareWireSqs(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, System.Action<BareWire.Transport.AWS.SQS.Configuration.ISqsConfigurator> configure) { }
+    }
+}

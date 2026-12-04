@@ -42,7 +42,7 @@ public sealed class PublicApiTests
     }
 
     // -------------------------------------------------------------------------
-    // Single-call transport bundle packages (Feature 15 — ADR-028).
+    // Single-call transport bundle packages.
     // Each bundle exposes exactly one public AddBareWireWith{Transport} method;
     // the new registration surface lives ONLY in the bundle assemblies, never in
     // Core or a Transport assembly.
@@ -114,6 +114,31 @@ public sealed class PublicApiTests
                      "by running RegenerateAllBaselines");
     }
 
+    // -------------------------------------------------------------------------
+    // The remaining broker transports are snapshotted too, so an internal type
+    // that accidentally becomes public fails the build in every transport,
+    // not only in RabbitMQ and InMemory.
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("BareWire.Transport.Kafka")]
+    [InlineData("BareWire.Transport.AzureServiceBus")]
+    [InlineData("BareWire.Transport.AWS.SQS")]
+    [InlineData("BareWire.Transport.Google.PubSub")]
+    public void Transport_PublicApi_ShouldMatchApproved(string assemblyName)
+    {
+        var assembly = TransportAssembly(assemblyName);
+        var options = new ApiGeneratorOptions { IncludeAssemblyAttributes = false };
+        var publicApi = assembly.GeneratePublicApi(options);
+
+        var approved = File.ReadAllText(GetApprovedFilePath(assemblyName));
+
+        publicApi.Should().Be(
+            approved,
+            because: $"a breaking public API change was detected in {assemblyName} — " +
+                     $"if intentional, update Approved/{assemblyName}.approved.txt by running RegenerateAllBaselines");
+    }
+
     [Fact(Skip = "Manual — run to regenerate baselines")]
     public void RegenerateAllBaselines()
     {
@@ -144,7 +169,29 @@ public sealed class PublicApiTests
 
         var rabbitMq = typeof(BareWire.Transport.RabbitMQ.ServiceCollectionExtensions).Assembly;
         File.WriteAllText(GetApprovedFilePath("BareWire.Transport.RabbitMQ"), rabbitMq.GeneratePublicApi(options));
+
+        foreach (var transport in new[]
+        {
+            "BareWire.Transport.Kafka",
+            "BareWire.Transport.AzureServiceBus",
+            "BareWire.Transport.AWS.SQS",
+            "BareWire.Transport.Google.PubSub",
+        })
+        {
+            File.WriteAllText(GetApprovedFilePath(transport), TransportAssembly(transport).GeneratePublicApi(options));
+        }
     }
+
+    private static System.Reflection.Assembly TransportAssembly(string assemblyName) => assemblyName switch
+    {
+        "BareWire.Transport.Kafka" => typeof(BareWire.Transport.Kafka.ServiceCollectionExtensions).Assembly,
+        "BareWire.Transport.AzureServiceBus" =>
+            typeof(BareWire.Transport.AzureServiceBus.ServiceCollectionExtensions).Assembly,
+        "BareWire.Transport.AWS.SQS" => typeof(BareWire.Transport.AWS.SQS.ServiceCollectionExtensions).Assembly,
+        "BareWire.Transport.Google.PubSub" =>
+            typeof(BareWire.Transport.Google.PubSub.ServiceCollectionExtensions).Assembly,
+        _ => throw new ArgumentOutOfRangeException(nameof(assemblyName), assemblyName, "Unknown transport assembly."),
+    };
 
     private static System.Reflection.Assembly BundleAssembly(string assemblyName) => assemblyName switch
     {

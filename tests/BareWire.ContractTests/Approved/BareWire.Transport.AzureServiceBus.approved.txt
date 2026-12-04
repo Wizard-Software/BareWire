@@ -1,0 +1,22 @@
+namespace BareWire.Transport.AzureServiceBus.Configuration
+{
+    public interface IAzureServiceBusConfigurator
+    {
+        void ConnectionString(string connectionString);
+        void MaxAutoLockRenewDuration(System.TimeSpan duration);
+        void MaxConcurrentCalls(int maxConcurrentCalls);
+        void PrefetchCount(int prefetchCount);
+        void ReceiveEndpoint(string queueName, System.Action<BareWire.Abstractions.Configuration.IReceiveEndpointConfigurator> configure);
+        void SessionIdleTimeout(System.TimeSpan idleTimeout);
+        void UseEntraIdAuth(string fullyQualifiedNamespace, Azure.Core.TokenCredential credential);
+        void UseSasAuth(string connectionString);
+        void UseSessions(int maxConcurrentSessions = 1);
+    }
+}
+namespace BareWire.Transport.AzureServiceBus
+{
+    public static class ServiceCollectionExtensions
+    {
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddBareWireAzureServiceBus(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, System.Action<BareWire.Transport.AzureServiceBus.Configuration.IAzureServiceBusConfigurator> configure) { }
+    }
+}

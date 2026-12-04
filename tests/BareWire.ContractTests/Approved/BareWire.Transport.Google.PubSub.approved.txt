@@ -1,0 +1,30 @@
+namespace BareWire.Transport.Google.PubSub.Configuration
+{
+    public interface IPubSubConfigurator
+    {
+        void AckDeadline(System.TimeSpan deadline);
+        void EnableMessageOrdering();
+        void MaxInFlightMessages(int max);
+        void MaxOutstandingBytes(long maxBytes);
+        void MaxOutstandingMessages(int max);
+        void ProjectId(string projectId);
+        void ReceiveEndpoint(string subscriptionId, System.Action<BareWire.Abstractions.Configuration.IReceiveEndpointConfigurator> configure);
+        void UseApplicationDefaultCredentials();
+        void UseEmulator(string endpoint);
+        void UseServiceAccountJson(string jsonFilePath);
+        void UseServiceAccountJsonContent(string jsonContent);
+    }
+}
+namespace BareWire.Transport.Google.PubSub
+{
+    public enum PubSubAuthMode
+    {
+        ApplicationDefault = 0,
+        ServiceAccountJson = 1,
+        EmulatorInsecure = 2,
+    }
+    public static class ServiceCollectionExtensions
+    {
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddBareWirePubSub(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, System.Action<BareWire.Transport.Google.PubSub.Configuration.IPubSubConfigurator> configure) { }
+    }
+}
