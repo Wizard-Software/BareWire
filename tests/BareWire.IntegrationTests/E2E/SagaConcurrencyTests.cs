@@ -94,7 +94,7 @@ public sealed class SagaConcurrencyTests(AspireFixture fixture)
 
         var configurator = new RabbitMqTopologyConfigurator();
         configurator.DeclareExchange(exchangeName, ExchangeType.Direct, durable: false, autoDelete: false);
-        configurator.DeclareQueue(queueName, durable: false, autoDelete: false);
+        configurator.DeclareQueue(queueName, durable: true, autoDelete: false);
         configurator.BindExchangeToQueue(exchangeName, queueName, routingKey: queueName);
         await adapter.DeployTopologyAsync(configurator.Build(), ct);
 
@@ -161,6 +161,16 @@ public sealed class SagaConcurrencyTests(AspireFixture fixture)
             await _executor.ProcessEventAsync(@event, consumeContext, ct);
 
             await adapter.SettleAsync(SettlementAction.Ack, inbound, ct);
+
+            // A consume stream that handed out a delivery keeps its channel open after the stream ends, so the
+            // caller can still settle it; the caller releases it afterwards, as the bus does. Closing it also
+            // returns to the queue any delivery the broker pushed to this channel but the caller never saw —
+            // left open, such a delivery stays unacknowledged and a later consume waits for it until timeout.
+            if (inbound.Headers.TryGetValue("BW-ConsumerChannelId", out string? channelId))
+            {
+                await adapter.ReleaseConsumerChannelAsync(channelId, ct);
+            }
+
             return;
         }
 

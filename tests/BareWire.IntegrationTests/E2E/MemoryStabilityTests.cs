@@ -105,7 +105,7 @@ public sealed class MemoryStabilityTests(AspireFixture fixture)
     }
 
     /// <summary>
-    /// Executes one iteration of publish → consume → Ack → Dispose.
+    /// Executes one iteration of publish → consume → Ack → release channel → Dispose.
     /// Returns the buffer to the pool via explicit <c>Dispose</c> after settlement (D-3).
     /// </summary>
     private static async Task RunSingleIterationAsync(
@@ -130,6 +130,15 @@ public sealed class MemoryStabilityTests(AspireFixture fixture)
         await adapter.SendBatchAsync([outbound], ct);
         InboundMessage received = await ConsumeOneAsync(adapter, queueName, ct);
         await adapter.SettleAsync(SettlementAction.Ack, received, ct);
+
+        // A consume stream that handed out a delivery keeps its channel open after the stream ends, so the
+        // caller can still settle it; the caller releases it afterwards, as the bus does. Without this every
+        // iteration leaves one channel open and the run exceeds the connection's channel limit (2047).
+        if (received.Headers.TryGetValue("BW-ConsumerChannelId", out string? channelId))
+        {
+            await adapter.ReleaseConsumerChannelAsync(channelId, ct);
+        }
+
         received.Dispose(); // D-3: explicit Dispose — returns buffer to ArrayPool
     }
 

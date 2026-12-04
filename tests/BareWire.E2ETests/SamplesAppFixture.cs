@@ -9,6 +9,7 @@ namespace BareWire.E2ETests;
 public sealed class SamplesAppFixture : IAsyncLifetime
 {
     private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(60);
     private DistributedApplication? _app;
     private string? _rabbitMqConnectionString;
 
@@ -19,9 +20,11 @@ public sealed class SamplesAppFixture : IAsyncLifetime
         _app = await builder.BuildAsync();
 
         var notifier = _app.Services.GetRequiredService<ResourceNotificationService>();
-        await _app.StartAsync();
 
+        // One budget covers the whole startup, StartAsync included: a resource that never becomes ready
+        // (for example a database the host never created) must fail the run, not hang it indefinitely.
         using var cts = new CancellationTokenSource(StartupTimeout);
+        await _app.StartAsync(cts.Token);
 
         // Wait for infrastructure to be healthy.
         await notifier.WaitForResourceHealthyAsync("rabbitmq", cts.Token);
@@ -88,7 +91,16 @@ public sealed class SamplesAppFixture : IAsyncLifetime
     {
         if (_app is not null)
         {
-            await _app.StopAsync();
+            using var stopCts = new CancellationTokenSource(StopTimeout);
+            try
+            {
+                await _app.StopAsync(stopCts.Token);
+            }
+            catch (OperationCanceledException) when (stopCts.IsCancellationRequested)
+            {
+                // A host that does not stop in time is still disposed below, which tears down its resources.
+            }
+
             await _app.DisposeAsync();
         }
     }
