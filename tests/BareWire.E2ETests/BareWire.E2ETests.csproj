@@ -10,7 +10,7 @@
     <PackageReference Include="Aspire.Hosting.PostgreSQL" />
     <PackageReference Include="RabbitMQ.Client" VersionOverride="7.2.2" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
-    <!-- Pin bezpieczeństwa: tranzytywny MessagePack (Aspire) — GHSA-hv8m-jj95-wg3x (NU1903) -->
+    <!-- Security pin: transitive MessagePack (from Aspire), GHSA-hv8m-jj95-wg3x (NU1903) -->
     <PackageReference Include="MessagePack" />
   </ItemGroup>
 
