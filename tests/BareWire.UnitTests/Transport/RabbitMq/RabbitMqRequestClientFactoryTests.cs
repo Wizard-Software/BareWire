@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using AwesomeAssertions;
 using BareWire.Abstractions.Routing;
 using BareWire.Abstractions.Serialization;
@@ -28,7 +30,8 @@ public sealed class RabbitMqRequestClientFactoryTests
         IExchangeResolver? exchangeResolver = null,
         IRoutingKeyResolver? routingKeyResolver = null,
         string defaultExchange = "",
-        IReadOnlyDictionary<Type, PublishRequestRegistration>? publishRequestMappings = null)
+        IReadOnlyDictionary<Type, PublishRequestRegistration>? publishRequestMappings = null,
+        Meter? meter = null)
     {
         var options = new RabbitMqTransportOptions
         {
@@ -50,7 +53,53 @@ public sealed class RabbitMqRequestClientFactoryTests
             exchangeResolver,
             routingKeyResolver,
             new RabbitMqHeaderMapper(),
-            NullLoggerFactory.Instance);
+            NullLoggerFactory.Instance,
+            meter: meter);
+    }
+
+    // ── Meter ownership ───────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task DisposeAsync_WhenMeterSupplied_DoesNotDisposeMeter()
+    {
+        // Arrange
+        using var meter = new Meter("BareWire");
+        var published = new ConcurrentQueue<string>();
+        int completed = 0;
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, l) =>
+            {
+                if (ReferenceEquals(instrument.Meter, meter))
+                {
+                    published.Enqueue(instrument.Name);
+                    l.EnableMeasurementEvents(instrument);
+                }
+            },
+            // Raised for an enabled instrument when its meter is disposed.
+            MeasurementsCompleted = (instrument, _) =>
+            {
+                if (ReferenceEquals(instrument.Meter, meter))
+                {
+                    Interlocked.Exchange(ref completed, 1);
+                }
+            },
+        };
+        listener.Start();
+        await using RabbitMqRequestClientFactory factory = CreateFactory(meter: meter);
+
+        // Act
+        await using (factory.BuildRequestClient<TestMessage>(
+            Substitute.For<IConnection>(), Substitute.For<IMessageSerializer>(),
+            targetExchange: string.Empty, routingKey: "rk", strict: false))
+        {
+        }
+
+        await factory.DisposeAsync();
+
+        // Assert
+        published.Should().Contain("barewire.responses.dropped_as_late");
+        Volatile.Read(ref completed).Should().Be(0);
     }
 
     // ── ResolveDispatch — per-type configuration (issue #13) ───────────────────

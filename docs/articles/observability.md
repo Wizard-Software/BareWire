@@ -44,6 +44,7 @@ BareWire emits the following metrics via OpenTelemetry:
 | `barewire.message.duration` | Histogram of message processing duration |
 | `barewire.message.size` | Histogram of the serialized payload size in bytes of published and consumed messages |
 | `barewire.publish.pending` | Number of messages waiting in the bus outgoing channel: `PublishAsync`, `PublishRawAsync`, `SendAsync`, `SendRawAsync` and responses. Requests of request clients do not pass through this channel and are not counted; each client limits its pending requests itself |
+| `barewire.responses.dropped_as_late` | Counter of late or duplicate responses the RabbitMQ request client dropped because the request had already been answered (competing responders: the first response wins). It has no tags and is created only when an `IMeterFactory` is registered |
 | `barewire.messages.redelivery_scheduled` | Counter of messages scheduled for delayed redelivery |
 | `barewire.messages.redelivery_exhausted` | Counter of messages whose delayed redelivery levels or deferrals were exhausted |
 | `barewire.messages.redelivery_failed` | Counter of failed attempts to schedule a delayed redelivery |

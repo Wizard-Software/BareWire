@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using BareWire.Abstractions.Observability;
 using BareWire.Abstractions;
 using BareWire.Abstractions.Configuration;
@@ -107,7 +108,8 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<IRoutingKeyResolver>(),
             sp.GetRequiredService<RabbitMqHeaderMapper>(),
             sp.GetRequiredService<ILoggerFactory>(),
-            sp.GetService<IBareWireInstrumentation>()));
+            sp.GetService<IBareWireInstrumentation>(),
+            meter: sp.GetService<IMeterFactory>()?.Create(RabbitMqRequestClientFactory.MeterName)));
 
         // Register topology so the core bus can deploy it on startup.
         if (options.Topology is not null)

@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using BareWire.Abstractions;
 using BareWire.Abstractions.Observability;
 using BareWire.Abstractions.Routing;
@@ -17,6 +18,9 @@ namespace BareWire.Transport.RabbitMQ;
 /// </summary>
 internal sealed partial class RabbitMqRequestClientFactory : IRequestClientFactory, IAsyncDisposable
 {
+    // Name of the meter the composition root creates through the host's IMeterFactory.
+    internal const string MeterName = "BareWire";
+
     // Connection name shown by the broker for the request client's own connection.
     internal const string RequestConnectionName = "BareWire-request";
 
@@ -30,6 +34,9 @@ internal sealed partial class RabbitMqRequestClientFactory : IRequestClientFacto
     private readonly RabbitMqHeaderMapper _headerMapper;
     private readonly ILoggerFactory _loggerFactory;
     private readonly IBareWireInstrumentation? _instrumentation;
+
+    // Owned by the host's IMeterFactory: handed to every request client, never disposed by this factory.
+    private readonly Meter? _meter;
     private readonly ILogger<RabbitMqRequestClientFactory> _logger;
     private readonly SemaphoreSlim _connectionLock = new(1, 1);
 
@@ -47,7 +54,8 @@ internal sealed partial class RabbitMqRequestClientFactory : IRequestClientFacto
         IRoutingKeyResolver routingKeyResolver,
         RabbitMqHeaderMapper headerMapper,
         ILoggerFactory loggerFactory,
-        IBareWireInstrumentation? instrumentation = null)
+        IBareWireInstrumentation? instrumentation = null,
+        Meter? meter = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(serializerResolver);
@@ -65,6 +73,7 @@ internal sealed partial class RabbitMqRequestClientFactory : IRequestClientFacto
         _headerMapper = headerMapper;
         _loggerFactory = loggerFactory;
         _instrumentation = instrumentation;
+        _meter = meter;
         _logger = loggerFactory.CreateLogger<RabbitMqRequestClientFactory>();
     }
 
@@ -127,7 +136,8 @@ internal sealed partial class RabbitMqRequestClientFactory : IRequestClientFacto
             strict: strict,
             headerMapper: _headerMapper,
             instrumentation: _instrumentation,
-            publishMetricsEndpoint: ResolvePublishMetricsEndpoint<T>());
+            publishMetricsEndpoint: ResolvePublishMetricsEndpoint<T>(),
+            meter: _meter);
     }
 
     /// <summary>
