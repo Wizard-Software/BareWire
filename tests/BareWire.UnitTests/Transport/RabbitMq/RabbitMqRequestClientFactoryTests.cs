@@ -92,6 +92,46 @@ public sealed class RabbitMqRequestClientFactoryTests
     }
 
     [Fact]
+    public async Task ResolvePublishMetricsEndpoint_WhenPublishStyleRegistered_ReturnsRoutingKeyResolverKey()
+    {
+        var mappings = new Dictionary<Type, PublishRequestRegistration>
+        {
+            [typeof(TestMessage)] = new PublishRequestRegistration(
+                "OrderSystem.Events:OrderSubmitted", Strict: false, AutoDeclare: false),
+        };
+        IRoutingKeyResolver routingKeyResolver = Substitute.For<IRoutingKeyResolver>();
+        routingKeyResolver.Resolve<TestMessage>().Returns("order.submitted");
+        await using var factory = CreateFactory(routingKeyResolver: routingKeyResolver, publishRequestMappings: mappings);
+
+        string endpoint = factory.ResolvePublishMetricsEndpoint<TestMessage>();
+
+        endpoint.Should().Be("order.submitted");
+        (_, _, string routingKey, _) = factory.ResolveDispatch<TestMessage>();
+        routingKey.Should().BeEmpty("publish-style dispatch still routes with an empty key");
+    }
+
+    [Fact]
+    public async Task BuildRequestClient_WhenPublishStyleRegistered_PassesResolverKeyAsMetricsEndpoint()
+    {
+        var mappings = new Dictionary<Type, PublishRequestRegistration>
+        {
+            [typeof(TestMessage)] = new PublishRequestRegistration(
+                "OrderSystem.Events:OrderSubmitted", Strict: false, AutoDeclare: false),
+        };
+        IRoutingKeyResolver routingKeyResolver = Substitute.For<IRoutingKeyResolver>();
+        routingKeyResolver.Resolve<TestMessage>().Returns("order.submitted");
+        await using var factory = CreateFactory(routingKeyResolver: routingKeyResolver, publishRequestMappings: mappings);
+        (IMessageSerializer serializer, string targetExchange, string routingKey, bool strict) =
+            factory.ResolveDispatch<TestMessage>();
+
+        await using RabbitMqRequestClient<TestMessage> client = factory.BuildRequestClient<TestMessage>(
+            Substitute.For<IConnection>(), serializer, targetExchange, routingKey, strict);
+
+        client.PublishMetricsEndpoint.Should().Be("order.submitted",
+            "without the factory argument a publish-style request records an empty endpoint tag");
+    }
+
+    [Fact]
     public async Task ResolveDispatch_UsesSerializerFromResolver()
     {
         // Arrange — MapSerializer<TestMessage, ...>() resolves to a specific serializer.

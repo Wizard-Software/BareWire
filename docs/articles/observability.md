@@ -38,14 +38,23 @@ BareWire emits the following metrics via OpenTelemetry:
 
 | Metric | Description |
 |---|---|
-| `barewire.messages.published` | Counter of published messages |
+| `barewire.messages.published` | Counter of messages handed to the transport: `IBus.PublishAsync` and `PublishRawAsync`, `ISendEndpoint.SendAsync` and `SendRawAsync` (including responses sent with `RespondAsync`), and requests sent by the RabbitMQ and in-memory request clients once the transport accepted them |
 | `barewire.messages.consumed` | Counter of consumed messages |
 | `barewire.publish.intercepted` | Counter of outbound messages captured by an outbound message interceptor (for example the transactional outbox buffering a message published from a consumer). Captured messages are not counted in `barewire.messages.published` |
 | `barewire.message.duration` | Histogram of message processing duration |
+| `barewire.message.size` | Histogram of the serialized payload size in bytes of published and consumed messages |
+| `barewire.publish.pending` | Number of messages waiting in the bus outgoing channel: `PublishAsync`, `PublishRawAsync`, `SendAsync`, `SendRawAsync` and responses. Requests of request clients do not pass through this channel and are not counted; each client limits its pending requests itself |
 | `barewire.messages.redelivery_scheduled` | Counter of messages scheduled for delayed redelivery |
 | `barewire.messages.redelivery_exhausted` | Counter of messages whose delayed redelivery levels or deferrals were exhausted |
 | `barewire.messages.redelivery_failed` | Counter of failed attempts to schedule a delayed redelivery |
 | `barewire.messages.redelivery_deferred` | Counter of messages deferred to a later delayed redelivery because their inbox claim was still active |
+
+The `endpoint` tag of `barewire.messages.published`, `barewire.message.size` and `barewire.publish.pending` is the
+routing key of the message (an empty string for `PublishRawAsync`). A request client reports the routing key
+resolved for the request type, also for publish-style requests, and never the exchange name. Responses sent with
+`RespondAsync` are counted in `barewire.messages.published` under the fixed value `(reply)`: the reply queue name
+is unique per request client (`amq.gen-*`, `bw.reply.*`) and would create one series per client.
+`barewire.publish.pending` uses the reply queue name for a response and returns to zero once the response has been sent.
 
 ### Delayed redelivery
 

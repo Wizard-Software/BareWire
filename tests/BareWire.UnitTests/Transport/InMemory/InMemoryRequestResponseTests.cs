@@ -6,6 +6,7 @@ using AwesomeAssertions;
 using BareWire.Abstractions;
 using BareWire.Abstractions.Configuration;
 using BareWire.Abstractions.Exceptions;
+using BareWire.Abstractions.Observability;
 using BareWire.Abstractions.Routing;
 using BareWire.Abstractions.Serialization;
 using BareWire.Abstractions.Topology;
@@ -18,6 +19,7 @@ using BareWire.Transport.InMemory.Configuration;
 using BareWire.Transport.InMemory.Internal;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using NSubstitute;
 using Xunit;
 
 namespace BareWire.UnitTests.Transport.InMemory;
@@ -90,6 +92,65 @@ public sealed class InMemoryRequestResponseTests
         services.Remove(original);
         services.AddSingleton<ITransportAdapter>(sp => decorator(
             (ITransportAdapter)original.ImplementationFactory!(sp)));
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_WhenRequestAccepted_RecordsPublishWithRoutingKeyTag()
+    {
+        (ServiceProvider provider, _) = await StartBusAsync();
+        await using (provider)
+        {
+            IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
+            var client = new InMemoryRequestClient<PingRequest>(
+                provider.GetRequiredService<ITransportAdapter>(),
+                provider.GetRequiredService<InMemoryReplyRegistry>(),
+                provider.GetRequiredService<ISerializerResolver>().Resolve<PingRequest>(),
+                provider.GetRequiredService<IDeserializerResolver>(),
+                provider.GetRequiredService<ILoggerFactory>().CreateLogger("test"),
+                targetExchange: string.Empty,
+                routingKey: "ping",
+                timeout: TimeSpan.FromSeconds(30),
+                instrumentation: instrumentation);
+            await using (client)
+            {
+                _ = await client.GetResponseAsync<PongResponse>(
+                    new PingRequest("hi"), TestContext.Current.CancellationToken);
+            }
+
+            instrumentation.Received(1).RecordPublish("ping", nameof(PingRequest), Arg.Is<int>(static n => n > 0));
+        }
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_WhenRequestNotAcceptedByTransport_DoesNotRecordPublish()
+    {
+        (ServiceProvider provider, _) = await StartBusAsync(t =>
+        {
+            t.GuaranteedRouting();
+            t.MapRoutingKey<UnroutedRequest>("nowhere");
+        });
+        await using (provider)
+        {
+            IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
+            var client = new InMemoryRequestClient<UnroutedRequest>(
+                provider.GetRequiredService<ITransportAdapter>(),
+                provider.GetRequiredService<InMemoryReplyRegistry>(),
+                provider.GetRequiredService<ISerializerResolver>().Resolve<UnroutedRequest>(),
+                provider.GetRequiredService<IDeserializerResolver>(),
+                provider.GetRequiredService<ILoggerFactory>().CreateLogger("test"),
+                targetExchange: string.Empty,
+                routingKey: "nowhere",
+                timeout: TimeSpan.FromSeconds(30),
+                instrumentation: instrumentation);
+            await using (client)
+            {
+                Func<Task> act = () => client.GetResponseAsync<PongResponse>(
+                    new UnroutedRequest("x"), TestContext.Current.CancellationToken);
+                await act.Should().ThrowAsync<BareWireTransportException>();
+            }
+
+            instrumentation.DidNotReceiveWithAnyArgs().RecordPublish(default!, default!, default);
+        }
     }
 
     [Fact]

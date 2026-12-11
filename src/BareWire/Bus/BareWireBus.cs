@@ -163,6 +163,16 @@ internal sealed partial class BareWireBus : IBus
     internal bool IsPublishIdle => _outgoingChannel.Reader.Count == 0 && Volatile.Read(ref _batchInFlight) == 0;
 
     /// <summary>
+    /// Constant, bounded value of the <c>endpoint</c> metric tag for responses sent through
+    /// <c>RespondAsync</c>: the reply queue name (<c>amq.gen-*</c>, <c>bw.reply.&lt;guid&gt;</c>) is unique
+    /// per request client and would otherwise create one metric series per client.
+    /// </summary>
+    internal const string ResponseEndpointTag = "(reply)";
+
+    /// <summary>Test-only read of the body bytes currently counted against <c>MaxPendingBytes</c>.</summary>
+    internal long PendingBytes => Interlocked.Read(ref _pendingBytes);
+
+    /// <summary>
     /// Gets the number of batches the publish loop has taken from the outgoing channel so far.
     /// </summary>
     /// <remarks>
@@ -682,7 +692,7 @@ internal sealed partial class BareWireBus : IBus
 
     // ── Inner send-endpoint ───────────────────────────────────────────────────
 
-    private sealed class BareWireSendEndpoint : ISendEndpoint, IContributingSendEndpoint
+    private sealed class BareWireSendEndpoint : ISendEndpoint, IContributingSendEndpoint, IResponseSendEndpoint
     {
         private readonly ISerializerResolver _serializerResolver;
         private readonly ChannelWriter<OutboundMessage> _channelWriter;
@@ -709,10 +719,19 @@ internal sealed partial class BareWireBus : IBus
 
         public Uri Address { get; }
 
-        public async Task SendAsync<T>(T message, CancellationToken cancellationToken = default)
+        public Task SendAsync<T>(T message, CancellationToken cancellationToken = default)
+            where T : class
+            => SendCoreAsync(message, isResponse: false, cancellationToken);
+
+        public Task SendResponseAsync<T>(T response, CancellationToken cancellationToken = default)
+            where T : class
+            => SendCoreAsync(response, isResponse: true, cancellationToken);
+
+        private async Task SendCoreAsync<T>(T message, bool isResponse, CancellationToken cancellationToken)
             where T : class
         {
             ArgumentNullException.ThrowIfNull(message);
+            ObjectDisposedException.ThrowIf(_bus._disposed, _bus);
 
             string routingKey = Address.AbsolutePath.TrimStart('/');
             Dictionary<string, string>? headers = null;
@@ -772,10 +791,19 @@ internal sealed partial class BareWireBus : IBus
                     headers: headers,
                     cancellationToken);
 
-                if (_bus._outboundInterceptor is not null && _bus.TryIntercept(outbound, typeof(T).Name))
+                if (_bus._outboundInterceptor is { IsCapturing: true } && _bus.TryIntercept(outbound, typeof(T).Name))
                     return;
 
+                // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in DecrementPendingBytes.
+                await _bus.WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
+                Interlocked.Add(ref _bus._pendingBytes, outbound.Body.Length);
+
+                _bus._instrumentation.RecordPublishPending(outbound.RoutingKey, +1);
+                _bus.CheckPublishHealthAlert();
+
                 await _channelWriter.WriteAsync(outbound, cancellationToken).ConfigureAwait(false);
+                _bus._instrumentation.RecordPublish(
+                    isResponse ? ResponseEndpointTag : outbound.RoutingKey, typeof(T).Name, outbound.Body.Length);
             }
             finally
             {
@@ -787,15 +815,31 @@ internal sealed partial class BareWireBus : IBus
             ReadOnlyMemory<byte> payload,
             string contentType,
             CancellationToken cancellationToken = default)
-            => SendRawAsync(payload, contentType, headerContributor: null, cancellationToken);
+            => SendRawCoreAsync(payload, contentType, headerContributor: null, isResponse: false, cancellationToken);
 
-        public async Task SendRawAsync(
+        public Task SendRawAsync(
             ReadOnlyMemory<byte> payload,
             string contentType,
             IOutboundHeaderContributor? headerContributor,
             CancellationToken cancellationToken = default)
+            => SendRawCoreAsync(payload, contentType, headerContributor, isResponse: false, cancellationToken);
+
+        public Task SendRawResponseAsync(
+            ReadOnlyMemory<byte> payload,
+            string contentType,
+            IOutboundHeaderContributor? headerContributor,
+            CancellationToken cancellationToken = default)
+            => SendRawCoreAsync(payload, contentType, headerContributor, isResponse: true, cancellationToken);
+
+        private async Task SendRawCoreAsync(
+            ReadOnlyMemory<byte> payload,
+            string contentType,
+            IOutboundHeaderContributor? headerContributor,
+            bool isResponse,
+            CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(contentType);
+            ObjectDisposedException.ThrowIf(_bus._disposed, _bus);
 
             string routingKey = Address.AbsolutePath.TrimStart('/');
             IReadOnlyDictionary<string, string> headers = s_emptyHeaders;
@@ -839,7 +883,16 @@ internal sealed partial class BareWireBus : IBus
                 if (_bus._outboundInterceptor is { IsCapturing: true } && _bus.TryInterceptRaw(outbound, "raw"))
                     return;
 
+                // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in DecrementPendingBytes.
+                await _bus.WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
+                Interlocked.Add(ref _bus._pendingBytes, outbound.Body.Length);
+
+                _bus._instrumentation.RecordPublishPending(outbound.RoutingKey, +1);
+                _bus.CheckPublishHealthAlert();
+
                 await _channelWriter.WriteAsync(outbound, cancellationToken).ConfigureAwait(false);
+                _bus._instrumentation.RecordPublish(
+                    isResponse ? ResponseEndpointTag : outbound.RoutingKey, "raw", outbound.Body.Length);
             }
             finally
             {

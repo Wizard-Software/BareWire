@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using AwesomeAssertions;
+using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Observability;
 using BareWire.Abstractions.Serialization;
 using BareWire.Abstractions.Transport;
@@ -13,6 +14,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Exceptions;
 
 namespace BareWire.UnitTests.Transport.RabbitMq;
 
@@ -218,6 +220,44 @@ public sealed class RabbitMqRequestClientTraceContextTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("", "test-queue")]
+    [InlineData("OrderSystem.Events:TestRequest", "")]
+    public async Task GetResponseAsync_WhenPublishConfirmed_RecordsPublishWithRoutingKeyTag(
+        string targetExchange, string routingKey)
+    {
+        IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
+        var client = CreateClient([], BytesSerializer("abc"u8.ToArray()), instrumentation,
+            targetExchange: targetExchange, routingKey: routingKey, publishMetricsEndpoint: "resolved.key");
+        await client.InitializeAsync(TestContext.Current.CancellationToken);
+
+        _ = await client.GetResponseAsync<TestResponse>(new TestRequest("a"), TestContext.Current.CancellationToken);
+
+        instrumentation.Received(1).RecordPublish("resolved.key", nameof(TestRequest), 3);
+        instrumentation.ReceivedCalls()
+            .Count(static c => c.GetMethodInfo().Name == nameof(IBareWireInstrumentation.RecordPublish))
+            .Should().Be(1);
+        instrumentation.DidNotReceiveWithAnyArgs().RecordPublishPending(default!, default);
+        await client.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_WhenPublishReturned_DoesNotRecordPublish()
+    {
+        IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
+        var client = CreateClient([], BytesSerializer("abc"u8.ToArray()), instrumentation,
+            targetExchange: "OrderSystem.Events:TestRequest", routingKey: "", publishMetricsEndpoint: "resolved.key",
+            publishFailure: new PublishException(1UL, isReturn: true));
+        await client.InitializeAsync(TestContext.Current.CancellationToken);
+
+        Func<Task> act = () => client.GetResponseAsync<TestResponse>(
+            new TestRequest("a"), TestContext.Current.CancellationToken);
+
+        await act.Should().ThrowAsync<BareWireTransportException>();
+        instrumentation.DidNotReceiveWithAnyArgs().RecordPublish(default!, default!, default);
+        await client.DisposeAsync();
+    }
+
     // ── Plumbing ────────────────────────────────────────────────────────────────
 
     private static IMessageSerializer SubstituteSerializer()
@@ -227,12 +267,24 @@ public sealed class RabbitMqRequestClientTraceContextTests : IDisposable
         return serializer;
     }
 
+    private static IMessageSerializer BytesSerializer(byte[] payload)
+    {
+        IMessageSerializer serializer = SubstituteSerializer();
+        serializer
+            .When(s => s.Serialize(Arg.Any<TestRequest>(), Arg.Any<IBufferWriter<byte>>()))
+            .Do(call => call.ArgAt<IBufferWriter<byte>>(1).Write(payload));
+        return serializer;
+    }
+
     private static RabbitMqRequestClient<TestRequest> CreateClient(
         List<BasicProperties> captured,
         IMessageSerializer serializer,
         IBareWireInstrumentation? instrumentation,
         RabbitMqHeaderMapper? headerMapper = null,
-        Exception? publishFailure = null)
+        Exception? publishFailure = null,
+        string targetExchange = "",
+        string routingKey = "test-queue",
+        string? publishMetricsEndpoint = null)
     {
         var responseDeserializer = Substitute.For<IMessageDeserializer>();
         responseDeserializer
@@ -284,13 +336,14 @@ public sealed class RabbitMqRequestClientTraceContextTests : IDisposable
             serializer: serializer,
             deserializerResolver: deserializerResolver,
             logger: NullLogger.Instance,
-            targetExchange: string.Empty,
-            routingKey: "test-queue",
+            targetExchange: targetExchange,
+            routingKey: routingKey,
             timeout: TimeSpan.FromSeconds(5),
             connectionUri: FakeConnectionUri,
             vhost: null,
             headerMapper: headerMapper,
-            instrumentation: instrumentation);
+            instrumentation: instrumentation,
+            publishMetricsEndpoint: publishMetricsEndpoint);
 
 #pragma warning disable CA2012 // NSubstitute fluent setup — ValueTask intentionally not awaited here
         publishChannel

@@ -63,7 +63,10 @@ public interface IBareWireInstrumentation
     /// Records a successful publish: increments the <c>barewire.messages.published</c> counter
     /// and records a sample in the <c>barewire.message.size</c> histogram.
     /// </summary>
-    /// <param name="endpoint">The target exchange or topic name.</param>
+    /// <param name="endpoint">
+    /// The routing key the message was published or sent with (an empty string for <c>PublishRawAsync</c>).
+    /// Responses sent with <c>RespondAsync</c> use a fixed value instead of the reply queue name.
+    /// </param>
     /// <param name="messageType">The fully-qualified or short message type name.</param>
     /// <param name="messageSize">The serialized payload size in bytes.</param>
     void RecordPublish(string endpoint, string messageType, int messageSize);
@@ -127,7 +130,10 @@ public interface IBareWireInstrumentation
     /// Pass a positive <paramref name="delta"/> when a message is enqueued and a negative delta
     /// when it is dequeued.
     /// </summary>
-    /// <param name="endpoint">The target exchange or topic name.</param>
+    /// <param name="endpoint">
+    /// The routing key of the pending message (an empty string for <c>PublishRawAsync</c>); for a response sent
+    /// with <c>RespondAsync</c> it is the reply queue name.
+    /// </param>
     /// <param name="delta">The change in pending publish count.</param>
     void RecordPublishPending(string endpoint, int delta);
 

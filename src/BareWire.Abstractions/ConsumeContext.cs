@@ -187,7 +187,12 @@ public abstract class ConsumeContext : IPublishEndpoint, ISendEndpointProvider
 
             ISendEndpoint endpoint = await GetSendEndpoint(new Uri(uriString), cancellationToken)
                 .ConfigureAwait(false);
-            await endpoint.SendAsync(response, cancellationToken).ConfigureAwait(false);
+            // The bus endpoint counts a response under a fixed tag, because the reply queue name
+            // (e.g. amq.gen-*) is unique per request client and would create one metric series per client.
+            if (endpoint is IResponseSendEndpoint responder)
+                await responder.SendResponseAsync(response, cancellationToken).ConfigureAwait(false);
+            else
+                await endpoint.SendAsync(response, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -220,7 +225,17 @@ public abstract class ConsumeContext : IPublishEndpoint, ISendEndpointProvider
 
                 // The response envelope writer doubles as the header contributor (e.g. MT-Activity-Id), so the
                 // MassTransit requester continues the trace. Endpoints that don't support it send the raw payload.
-                if (endpoint is IContributingSendEndpoint contributing)
+                if (endpoint is IResponseSendEndpoint responder)
+                {
+                    // Counted under the fixed response tag (see the ReplyTo branch above).
+                    await responder.SendRawResponseAsync(
+                            payload,
+                            "application/vnd.masstransit+json",
+                            ResponseEnvelopeWriter as IOutboundHeaderContributor,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                else if (endpoint is IContributingSendEndpoint contributing)
                 {
                     await contributing.SendRawAsync(
                             payload,

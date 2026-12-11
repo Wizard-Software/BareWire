@@ -241,7 +241,16 @@ internal sealed partial class InMemoryRequestClient<TRequest> : IRequestClient<T
 
             OutboundMessage outbound = BuildRequest(request, requestId, activity);
 
-            return await _adapter.SendBatchAsync([outbound], cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<SendResult> results = await _adapter.SendBatchAsync([outbound], cancellationToken)
+                .ConfigureAwait(false);
+
+            // Only a request the transport accepted counts as published.
+            if (results.Count == 1 && results[0].IsConfirmed)
+            {
+                _instrumentation?.RecordPublish(_routingKey, typeof(TRequest).Name, outbound.Body.Length);
+            }
+
+            return results;
         }
         finally
         {
