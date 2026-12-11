@@ -28,6 +28,13 @@ public sealed class BareWireBusTests
 {
     // ── Helpers ───────────────────────────────────────────────────────────────
 
+    private static int SendEndpointCacheCount(BareWireBus bus)
+    {
+        FieldInfo field = typeof(BareWireBus).GetField("_sendEndpoints", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("BareWireBus._sendEndpoints was not found.");
+        return ((System.Collections.Concurrent.ConcurrentDictionary<Uri, ISendEndpoint>)field.GetValue(bus)!).Count;
+    }
+
     private static (BareWireBus Bus, ITransportAdapter Adapter, IMessageSerializer Serializer)
         CreateBus(
             int maxPendingPublishes = 1_000,
@@ -814,6 +821,35 @@ public sealed class BareWireBusTests
         endpointA.Should().NotBeSameAs(endpointB);
         endpointA.Address.Should().Be(addressA);
         endpointB.Address.Should().Be(addressB);
+
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task GetSendEndpoint_WithCorrelationIdQuery_DoesNotCacheEndpoint()
+    {
+        var (bus, _, _) = CreateBus();
+        Uri cachedAddress = new("rabbitmq://localhost/reply-q");
+
+        for (int i = 0; i < 50; i++)
+        {
+            // The two reply shapes of ConsumeContext.RespondAsync: a ReplyTo queue with its own
+            // correlation-id query, and a sender-chosen reply queue without a query (ReplyTo without
+            // a correlation-id, or the MassTransit responseAddress).
+            Uri replyAddress = new($"queue://localhost/reply-q?correlation-id={Guid.NewGuid():D}");
+            Uri senderChosenQueue = new($"queue://localhost/reply-{i}");
+
+            ISendEndpoint replyEndpoint = await bus.GetSendEndpoint(replyAddress, CancellationToken.None);
+            replyEndpoint.Address.Should().Be(replyAddress);
+
+            ISendEndpoint queueEndpoint = await bus.GetSendEndpoint(senderChosenQueue, CancellationToken.None);
+            queueEndpoint.Address.Should().Be(senderChosenQueue);
+
+            await bus.GetSendEndpoint(cachedAddress, CancellationToken.None);
+        }
+
+        // Only the rabbitmq:// address without a query is cached, once.
+        SendEndpointCacheCount(bus).Should().Be(1);
 
         await bus.DisposeAsync();
     }

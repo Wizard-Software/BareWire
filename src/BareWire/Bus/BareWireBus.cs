@@ -326,6 +326,16 @@ internal sealed partial class BareWireBus : IBus
         ArgumentNullException.ThrowIfNull(address);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
+        // Reply addresses come from the incoming request: a queue:// address names a reply queue the
+        // sender picked, and a query (such as correlation-id) makes the address unique per response.
+        // Caching them would add entries that grow with traffic and are never removed.
+        if (address.IsAbsoluteUri
+            && (address.Scheme.Equals("queue", StringComparison.OrdinalIgnoreCase) || address.Query.Length > 0))
+        {
+            return Task.FromResult<ISendEndpoint>(
+                new BareWireSendEndpoint(address, _serializerResolver, _outgoingChannel.Writer, this));
+        }
+
         ISendEndpoint endpoint = _sendEndpoints.GetOrAdd(
             address,
             static (uri, state) => new BareWireSendEndpoint(
@@ -699,7 +709,7 @@ internal sealed partial class BareWireBus : IBus
         private readonly BareWireBus _bus;
 
         // Span tag value for messaging.destination: scheme, host and path only — never user info or query string
-        // (which can carry credentials or the correlation id). Computed once per cached endpoint.
+        // (which can carry credentials or the correlation id). Computed once per endpoint instance.
         private readonly string _destination;
 
         internal BareWireSendEndpoint(
