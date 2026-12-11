@@ -218,6 +218,20 @@ public sealed class BareWireBusTests
         }
     }
 
+    private static void PublishRawSynchronously(
+        BareWireBus bus, ReadOnlyMemory<byte> payload, string contentType, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            Task publish = bus.PublishRawAsync(payload, contentType, CancellationToken.None);
+            if (!publish.IsCompletedSuccessfully)
+            {
+                throw new InvalidOperationException(
+                    "A publish suspended; the allocation measurement needs synchronous publishes.");
+            }
+        }
+    }
+
     private static void SendTypedSynchronously(ISendEndpoint endpoint, BusTestMessage message, int count)
     {
         for (int i = 0; i < count; i++)
@@ -388,6 +402,33 @@ public sealed class BareWireBusTests
     }
 
     [Fact]
+    public async Task PublishRawAsync_Repeated_AllocatesOnlyTheOutboundMessage()
+    {
+        SkipUnlessBareWireIsOptimized();
+        var (bus, adapter, _) = CreateBus(maxPendingPublishes: 10_000);
+        BatchCapture.Attach(adapter);
+        ReadOnlyMemory<byte> payload = new byte[16];
+        const string contentType = "application/octet-stream";
+
+        PublishRawSynchronously(bus, payload, contentType, 1_100);
+
+        Dictionary<string, string> headers = [];
+        var holder = new OutboundMessage[1];
+        long referenceBefore = GC.GetAllocatedBytesForCurrentThread();
+        holder[0] = new OutboundMessage("", headers, payload, contentType);
+        long outboundMessageBytes = GC.GetAllocatedBytesForCurrentThread() - referenceBefore;
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        PublishRawSynchronously(bus, payload, contentType, 900);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        outboundMessageBytes.Should().BePositive();
+        ((after - before) / 900).Should().BeLessThanOrEqualTo(outboundMessageBytes,
+            "the byte budget, pending accounting and RecordPublish add no allocation per raw publish");
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
     public async Task SendAsync_RepeatedOnCachedEndpoint_AllocatesOnlyTheSerializedOutboundMessage()
     {
         SkipUnlessBareWireIsOptimized();
@@ -415,6 +456,64 @@ public sealed class BareWireBusTests
         ((after - before) / 900).Should().BeLessThanOrEqualTo(referenceBytesPerSend,
             "the byte budget, pending accounting, health check and RecordPublish add no allocation per typed send");
         await bus.DisposeAsync();
+    }
+
+    /// <summary>
+    /// Allocation guard for many writers blocked on a full channel in Wait mode. Runs in a non-parallel collection
+    /// because it reads the process-wide allocation counter.
+    /// </summary>
+    [Collection(AllocationGateIsolation.Name)]
+    public sealed class ManyBlockedWritersAllocationTests
+    {
+        private const int Writers = 1_024;
+        private const int PerWriter = 32;
+        private const long BudgetBytesPerMessage = 768;
+
+        private static readonly IReadOnlyList<SendResult> s_noResults = [];
+
+        private static async Task RunWritersAsync(BareWireBus bus, ReadOnlyMemory<byte> payload)
+        {
+            Task[] tasks = new Task[Writers];
+            for (int w = 0; w < Writers; w++)
+            {
+                tasks[w] = Task.Run(async () =>
+                {
+                    for (int i = 0; i < PerWriter; i++)
+                        await bus.PublishRawAsync(payload, "application/octet-stream", CancellationToken.None);
+                });
+            }
+
+            await Task.WhenAll(tasks);
+        }
+
+        [Fact]
+        public async Task PublishRawAsync_ManyWritersBlockedInWaitMode_AllocatesBelowTheTargetPerMessage()
+        {
+            SkipUnlessBareWireIsOptimized();
+            var (bus, adapter, _) = CreateBus(maxPendingPublishes: 8);
+
+            // A slow transport keeps the small channel full, so almost every writer waits for space.
+            adapter.SendBatchAsync(Arg.Any<IReadOnlyList<OutboundMessage>>(), Arg.Any<CancellationToken>())
+                .Returns(async _ =>
+                {
+                    await Task.Delay(1, CancellationToken.None);
+                    return s_noResults;
+                });
+            bus.StartPublishing();
+            ReadOnlyMemory<byte> payload = new byte[16];
+
+            await RunWritersAsync(bus, payload); // warm-up: JIT, pools, thread-pool growth
+
+            GC.Collect();
+            long before = GC.GetTotalAllocatedBytes(precise: true);
+            await RunWritersAsync(bus, payload);
+            long after = GC.GetTotalAllocatedBytes(precise: true);
+
+            long bytesPerMessage = (after - before) / (Writers * PerWriter);
+            bytesPerMessage.Should().BeLessThan(BudgetBytesPerMessage,
+                "blocked writers in Wait mode must not allocate a wait operation per wake-up");
+            await bus.DisposeAsync();
+        }
     }
 
     // ── PublishAsync ─────────────────────────────────────────────────────────

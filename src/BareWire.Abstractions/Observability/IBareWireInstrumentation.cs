@@ -139,11 +139,21 @@ public interface IBareWireInstrumentation
 
     /// <summary>
     /// Records a rejected publish: increments the <c>barewire.publish.rejected</c> counter.
-    /// Call this when <c>BoundedChannelFullMode.DropWrite</c> drops a message because
-    /// the outgoing channel is at capacity.
+    /// Called when the outgoing channel of the bus discards a message because it is full under a drop mode of
+    /// <c>PublishFlowControlOptions.FullMode</c>: <c>DropWrite</c> discards the message being written,
+    /// <c>DropNewest</c> the newest buffered message and <c>DropOldest</c> the oldest buffered message.
     /// </summary>
-    /// <param name="endpoint">The target exchange or topic name.</param>
-    /// <param name="messageType">The fully-qualified or short message type name.</param>
+    /// <param name="endpoint">
+    /// The routing key of the discarded message (an empty string for <c>PublishRawAsync</c>). For a response
+    /// (typed or raw, for example sent with <c>RespondAsync</c>) it is the fixed value <c>(reply)</c> in every drop
+    /// mode, as for <see cref="RecordPublish"/>.
+    /// </param>
+    /// <param name="messageType">
+    /// Under <c>DropWrite</c>, the type the write path reports to <see cref="RecordPublish"/>: the CLR type name,
+    /// or <c>raw</c> for raw payloads. Under <c>DropNewest</c> and <c>DropOldest</c>, the value of the
+    /// <c>BW-MessageType</c> header of the discarded message, or <c>unknown</c> when it has none (raw publishes and
+    /// messages sent through <c>ISendEndpoint</c>).
+    /// </param>
     void RecordPublishRejected(string endpoint, string messageType);
 
     /// <summary>
