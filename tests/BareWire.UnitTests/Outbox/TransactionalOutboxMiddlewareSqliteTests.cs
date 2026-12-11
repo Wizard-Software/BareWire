@@ -129,7 +129,7 @@ public sealed class TransactionalOutboxMiddlewareSqliteTests : IAsyncLifetime
     {
         // Arrange
         TransactionalOutboxMiddleware middleware = CreateMiddleware(_inboxStore);
-        IOutboxConnectionAccessor accessor = new OutboxConnectionAccessor();
+        OutboxConnectionAccessor accessor = new();
         DbTransaction? seen = null;
         System.Transactions.Transaction? ambient = System.Transactions.Transaction.Current;
         NextMiddleware next = _ =>
@@ -153,7 +153,7 @@ public sealed class TransactionalOutboxMiddlewareSqliteTests : IAsyncLifetime
     {
         // Arrange
         TransactionalOutboxMiddleware middleware = CreateMiddleware(_inboxStore);
-        IOutboxConnectionAccessor accessor = new OutboxConnectionAccessor();
+        OutboxConnectionAccessor accessor = new();
         NextMiddleware next = _ =>
         {
             accessor.CurrentTransaction!.Commit();
@@ -233,7 +233,7 @@ public sealed class TransactionalOutboxMiddlewareSqliteTests : IAsyncLifetime
             await create.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
         }
 
-        IOutboxConnectionAccessor accessor = new OutboxConnectionAccessor();
+        OutboxConnectionAccessor accessor = new();
         IInboxStore inboxStore = markProcessedFails ? new ThrowingMarkProcessedInboxStore(_inboxStore) : _inboxStore;
         TransactionalOutboxMiddleware middleware = CreateMiddleware(inboxStore);
         NextMiddleware next = async _ =>

@@ -20,7 +20,7 @@ public sealed class BareWireInstrumentationTests : IDisposable
     private readonly Meter _unlistenedMeter = new("BareWire.UnitTests.DelayedRedelivery.Unlistened");
     private readonly BareWireMetrics _metrics;
     private readonly BareWireMetrics _unlistenedMetrics;
-    private readonly IBareWireInstrumentation _instrumentation;
+    private readonly BareWireInstrumentation _instrumentation;
     private readonly IBareWireInstrumentation _unlistened;
     private readonly MeterListener _meterListener = new();
     private readonly ActivitySource _source = new("BareWire");

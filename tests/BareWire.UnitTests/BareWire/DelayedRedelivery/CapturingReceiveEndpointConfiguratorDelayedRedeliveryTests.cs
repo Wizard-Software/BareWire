@@ -9,7 +9,7 @@ public sealed class CapturingReceiveEndpointConfiguratorDelayedRedeliveryTests
     [Fact]
     public void UseDelayedRedelivery_FromConsumerDefinitionEndpoint_ThrowsNotSupportedWithMemberName()
     {
-        IReceiveEndpointConfigurator sut = new CapturingReceiveEndpointConfigurator();
+        CapturingReceiveEndpointConfigurator sut = new();
 
         Action act = () => sut.UseDelayedRedelivery(r => r.Intervals(TimeSpan.FromMinutes(1)));
 
@@ -21,7 +21,7 @@ public sealed class CapturingReceiveEndpointConfiguratorDelayedRedeliveryTests
     [Fact]
     public void UseDelayedRedelivery_WhenConfigureIsNull_ThrowsArgumentNullException()
     {
-        IReceiveEndpointConfigurator sut = new CapturingReceiveEndpointConfigurator();
+        CapturingReceiveEndpointConfigurator sut = new();
 
         Action act = () => sut.UseDelayedRedelivery(null!);
 
