@@ -71,7 +71,11 @@ public sealed class BareWireBusControlGracefulDrainTests
         yield break;
     }
 
-    private static Harness CreateControl(BusShutdownOptions? shutdownOptions, bool withDrainSeam = true)
+    private static Harness CreateControl(
+        BusShutdownOptions? shutdownOptions,
+        bool withDrainSeam = true,
+        ITransportAdapter? transport = null,
+        PublishFlowControlOptions? publishFlowControl = null)
     {
         ITransportAdapter adapter = withDrainSeam
             ? Substitute.For<ITransportAdapter, IGracefulDrainTransport>()
@@ -111,11 +115,11 @@ public sealed class BareWireBusControlGracefulDrainTests
         FlowController flowController = new(NullLogger<FlowController>.Instance);
 
         BareWireBus bus = new(
-            adapter,
+            transport ?? adapter,
             new DefaultSerializerResolver(serializer),
             pipeline,
             flowController,
-            new PublishFlowControlOptions(),
+            publishFlowControl ?? new PublishFlowControlOptions(),
             NullLogger<BareWireBus>.Instance,
             new NullInstrumentation());
 
@@ -131,7 +135,7 @@ public sealed class BareWireBusControlGracefulDrainTests
 
         BareWireBusControl control = new(
             bus,
-            adapter,
+            transport ?? adapter,
             flowController,
             configurator,
             NullLogger<BareWireBusControl>.Instance,
@@ -491,5 +495,76 @@ public sealed class BareWireBusControlGracefulDrainTests
 
         CancellationToken consumerTokenFinal = await h.ConsumerTokenReady.Task;
         consumerTokenFinal.IsCancellationRequested.Should().BeTrue();
+    }
+
+    /// <summary>Keeps every pool thread busy, so it runs in the non-parallel collection.</summary>
+    [Collection(AllocationGateIsolation.Name)]
+    public sealed class BusyThreadPoolTests
+    {
+        // 0 ms: a blocked writer whose wake-up lags behind the loop must still be sent.
+        // 20 ms per batch: the blocked writers outlive the stop call, so StopAsync has to wait for them.
+        [Theory]
+        [InlineData(0)]
+        [InlineData(20)]
+        public async Task StopAsync_WritersBlockedOnFullChannelAndBusyThreadPool_SendsEveryBlockedWrite(int sendDelayMs)
+        {
+            const int stops = 10;
+            const int writes = 300;
+            TimeSpan limit = TimeSpan.FromSeconds(20);
+
+            // Delays every pool work item, so a blocked writer's wake-up lags behind the publisher loop.
+            using CancellationTokenSource busy = new();
+            Task[] load = [.. Enumerable.Range(0, Environment.ProcessorCount * 8).Select(_ => Task.Run(async () =>
+            {
+                while (!busy.IsCancellationRequested)
+                {
+                    Thread.SpinWait(3_000);
+                    await Task.Yield();
+                }
+            }, CancellationToken.None))];
+
+            int failedWrites = 0;
+            try
+            {
+                for (int stop = 0; stop < stops; stop++)
+                {
+                    TaskCompletionSource firstSend = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    TaskCompletionSource transportReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    RecordingTransportAdapter transport = new()
+                    {
+                        OnSend = async ct =>
+                        {
+                            firstSend.TrySetResult();
+                            await transportReady.Task;
+                            await Task.Delay(sendDelayMs, ct);
+                        },
+                    };
+                    Harness h = CreateControl(
+                        shutdownOptions: null, transport: transport,
+                        publishFlowControl: new PublishFlowControlOptions { MaxPendingPublishes = 1 });
+                    await h.Control.StartAsync();
+                    Task[] blocked = [.. Enumerable.Range(0, writes).Select(id =>
+                        h.Control.PublishRawAsync(BitConverter.GetBytes(id), "application/octet-stream"))];
+                    await firstSend.Task.WaitAsync(limit);
+
+                    Task stopping = h.Control.StopAsync();
+                    transportReady.SetResult();
+                    await stopping.WaitAsync(limit);
+                    await Task.WhenAll(blocked).ContinueWith(static _ => { }, TaskScheduler.Default).WaitAsync(limit);
+
+                    int failed = blocked.Count(static t => !t.IsCompletedSuccessfully);
+                    transport.SentIds.Should().HaveCount(
+                        writes - failed, "a publish succeeds only when its message is sent");
+                    failedWrites += failed;
+                }
+            }
+            finally
+            {
+                await busy.CancelAsync();
+                await Task.WhenAll(load);
+            }
+
+            failedWrites.Should().Be(0, "a graceful stop waits for the writers that were already blocked");
+        }
     }
 }

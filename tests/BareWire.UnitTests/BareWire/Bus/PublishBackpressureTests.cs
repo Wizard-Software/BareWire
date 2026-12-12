@@ -494,6 +494,11 @@ public sealed class PublishBackpressureTests
 
     // ── Writers blocked on a full channel ────────────────────────────────────
 
+    private static int[] BatchSizes(ITransportAdapter adapter) =>
+        [.. adapter.ReceivedCalls()
+            .Where(c => c.GetMethodInfo().Name == nameof(ITransportAdapter.SendBatchAsync))
+            .Select(c => ((IReadOnlyList<OutboundMessage>)c.GetArguments()[0]!).Count)];
+
     private static void RecordSentIds(ITransportAdapter adapter, ConcurrentQueue<int> sent, int delayMs = 0)
     {
         adapter.SendBatchAsync(Arg.Any<IReadOnlyList<OutboundMessage>>(), Arg.Any<CancellationToken>())
@@ -511,6 +516,68 @@ public sealed class PublishBackpressureTests
                     await Task.Yield();
                 return (IReadOnlyList<SendResult>)[];
             });
+    }
+
+    [Theory]
+    [InlineData("Publish", false)]
+    [InlineData("Publish", true)]
+    [InlineData("PublishRaw", false)]
+    [InlineData("PublishRaw", true)]
+    [InlineData("SendRaw", false)]
+    [InlineData("SendRaw", true)]
+    [InlineData("Send", false)]
+    [InlineData("Send", true)]
+    public async Task WritePath_WritersBlockedOnFullChannel_JoinTheFirstBatch(string path, bool cancellableToken)
+    {
+        const int capacity = 4;
+        const int writes = 32;
+        PublishCounters counters = new();
+        var (bus, adapter) = CreateBus(maxPendingPublishes: capacity, fullMode: BoundedChannelFullMode.Wait,
+            instrumentation: CreateRecordingInstrumentation(counters), payloadBytes: 3);
+        using CancellationTokenSource cts = new();
+        CancellationToken token = cancellableToken ? cts.Token : CancellationToken.None;
+
+        // Loop not started: the first writes fill the channel, the rest block in arrival order.
+        Task[] inFlight = [.. Enumerable.Range(0, writes).Select(_ => WriteOnceAsync(bus, path, token))];
+        inFlight.Count(static t => !t.IsCompleted).Should().Be(writes - capacity);
+
+        bus.StartPublishing();
+        await Task.WhenAll(inFlight);
+        await WaitUntilAsync(
+            () => SentCount(adapter) == writes && Volatile.Read(ref counters.PendingSum) == 0 && bus.PendingBytes == 0,
+            TimeSpan.FromSeconds(5));
+
+        BatchSizes(adapter)[0].Should().Be(writes,
+            "the publisher loop takes the blocked writers' messages into the batch it is building");
+        Volatile.Read(ref counters.Published).Should().Be(writes);
+        counters.Rejected.Should().BeEmpty();
+        await bus.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PublishRawAsync_MoreBlockedWritersThanABatch_FirstBatchHasSixtyFourAndOrderIsFifo(
+        bool cancellableToken)
+    {
+        const int writes = 150;
+        var (bus, adapter) = CreateBus(maxPendingPublishes: 4, fullMode: BoundedChannelFullMode.Wait);
+        ConcurrentQueue<int> sent = [];
+        RecordSentIds(adapter, sent);
+        using CancellationTokenSource cts = new();
+        CancellationToken token = cancellableToken ? cts.Token : CancellationToken.None;
+
+        Task[] inFlight = [.. Enumerable.Range(0, writes)
+            .Select(i => bus.PublishRawAsync(BitConverter.GetBytes(i), "application/octet-stream", token))];
+
+        bus.StartPublishing();
+        await Task.WhenAll(inFlight);
+        await WaitUntilAsync(() => sent.Count == writes && bus.PendingBytes == 0, TimeSpan.FromSeconds(5));
+
+        sent.Should().Equal(Enumerable.Range(0, writes), "blocked writers are admitted in arrival order");
+        BatchSizes(adapter)[0].Should().Be(64);
+        BatchSizes(adapter).Sum().Should().Be(writes);
+        await bus.DisposeAsync();
     }
 
     [Theory]
@@ -539,6 +606,116 @@ public sealed class PublishBackpressureTests
         Volatile.Read(ref counters.PendingSum).Should().Be(1);
         Volatile.Read(ref counters.Published).Should().Be(1);
         counters.Rejected.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_CancelledWritesRetriedWhileTransportIsBlocked_LeaveNothingBehind()
+    {
+        const int capacity = 10;
+        PublishCounters counters = new();
+        var (bus, adapter) = CreateBus(maxPendingPublishes: capacity, maxPendingBytes: 45,
+            fullMode: BoundedChannelFullMode.Wait, instrumentation: CreateRecordingInstrumentation(counters));
+        TaskCompletionSource transport = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        adapter.SendBatchAsync(Arg.Any<IReadOnlyList<OutboundMessage>>(), Arg.Any<CancellationToken>())
+            .Returns(async _ =>
+            {
+                await transport.Task;
+                return (IReadOnlyList<SendResult>)[];
+            });
+        bus.StartPublishing();
+
+        await WriteOnceAsync(bus, "PublishRaw"); // taken by the loop, which then waits for the transport
+        await WaitUntilAsync(() => SentCount(adapter) == 1, TimeSpan.FromSeconds(5));
+        for (int i = 0; i < capacity; i++)
+            await WriteOnceAsync(bus, "PublishRaw"); // channel full
+
+        for (int attempt = 0; attempt < 50; attempt++)
+        {
+            using CancellationTokenSource cts = new();
+            Task write = WriteOnceAsync(bus, "PublishRaw", cts.Token);
+            write.IsCompleted.Should().BeFalse("the channel is full and the transport is blocked");
+            await cts.CancelAsync();
+            Func<Task> act = () => write;
+            await act.Should().ThrowAsync<OperationCanceledException>();
+            bus.PendingBytes.Should().Be(33, "a cancelled write gives its bytes back at once");
+            bus.BlockedWriterCount.Should().Be(0);
+        }
+
+        Volatile.Read(ref counters.PendingSum).Should().Be(capacity + 1);
+
+        transport.SetResult();
+        await WaitUntilAsync(
+            () => SentCount(adapter) == capacity + 1
+                && Volatile.Read(ref counters.PendingSum) == 0
+                && bus.PendingBytes == 0,
+            TimeSpan.FromSeconds(5));
+        SentCount(adapter).Should().Be(capacity + 1, "no cancelled write is sent");
+        Volatile.Read(ref counters.PendingSum).Should().Be(0);
+        bus.PendingBytes.Should().Be(0);
+        Volatile.Read(ref counters.Published).Should().Be(capacity + 1);
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_CancelledWhileBlockedThenBusDisposed_KeepsOnlyTheAcceptedMessage()
+    {
+        PublishCounters counters = new();
+        var (bus, _) = CreateBus(maxPendingPublishes: 1, fullMode: BoundedChannelFullMode.Wait,
+            instrumentation: CreateRecordingInstrumentation(counters));
+        await WriteOnceAsync(bus, "PublishRaw"); // loop never started: channel now full
+
+        using CancellationTokenSource cts = new();
+        Task cancelled = WriteOnceAsync(bus, "PublishRaw", cts.Token);
+        cancelled.IsCompleted.Should().BeFalse("the write waits for space in the full channel");
+        await cts.CancelAsync();
+        Func<Task> act = () => cancelled;
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        bus.PendingBytes.Should().Be(3);
+
+        await bus.DisposeAsync();
+
+        bus.PendingBytes.Should().Be(3);
+        Volatile.Read(ref counters.PendingSum).Should().Be(1);
+        Volatile.Read(ref counters.Published).Should().Be(1);
+        counters.Rejected.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_CancellationRacesThePublisherLoop_CancelledWritesAreNeverSent()
+    {
+        const int writes = 2_000;
+        PublishCounters counters = new();
+        var (bus, adapter) = CreateBus(maxPendingPublishes: 2, fullMode: BoundedChannelFullMode.Wait,
+            instrumentation: CreateRecordingInstrumentation(counters));
+        ConcurrentQueue<int> sent = [];
+        RecordSentIds(adapter, sent);
+        bus.StartPublishing();
+
+        bool[] succeeded = await Task.WhenAll(Enumerable.Range(0, writes).Select(i => Task.Run(async () =>
+        {
+            using CancellationTokenSource cts = new();
+            Task write = bus.PublishRawAsync(BitConverter.GetBytes(i), "application/octet-stream", cts.Token);
+            if (i % 2 == 0)
+                await cts.CancelAsync(); // races the publisher loop reading this very write
+            try
+            {
+                await write;
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+        }, CancellationToken.None)));
+
+        await WaitUntilAsync(
+            () => Volatile.Read(ref counters.PendingSum) == 0 && bus.PendingBytes == 0, TimeSpan.FromSeconds(30));
+        sent.Order().Should().Equal(Enumerable.Range(0, writes).Where(i => succeeded[i]),
+            "every successful write is sent exactly once and no cancelled write is sent");
+        Volatile.Read(ref counters.PendingSum).Should().Be(0);
+        bus.PendingBytes.Should().Be(0);
+        bus.BlockedWriterCount.Should().Be(0);
+        await bus.DisposeAsync();
     }
 
     [Theory]
@@ -598,7 +775,46 @@ public sealed class PublishBackpressureTests
                 $"a write succeeded iff it was sent (variant {variant}, iteration {iteration})");
             bus.PendingBytes.Should().Be(0);
             Volatile.Read(ref counters.PendingSum).Should().Be(0);
+            bus.BlockedWriterCount.Should().Be(0);
         }
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_WriterArrivingUnderContinuousLoad_CompletesPromptly()
+    {
+        PublishCounters counters = new();
+        var (bus, adapter) = CreateBus(maxPendingPublishes: 4, fullMode: BoundedChannelFullMode.Wait,
+            instrumentation: CreateRecordingInstrumentation(counters));
+        adapter.SendBatchAsync(Arg.Any<IReadOnlyList<OutboundMessage>>(), Arg.Any<CancellationToken>())
+            .Returns(async _ =>
+            {
+                await Task.Delay(2, CancellationToken.None);
+                return (IReadOnlyList<SendResult>)[];
+            });
+        bus.StartPublishing();
+
+        using CancellationTokenSource stop = new();
+        Task[] competitors = [.. Enumerable.Range(0, 64).Select(_ => Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+                await bus.PublishRawAsync(RawPayload, "application/octet-stream", CancellationToken.None);
+        }, CancellationToken.None))];
+
+        await Task.Delay(500, CancellationToken.None);
+        List<double> latencies = [];
+        for (int i = 0; i < 20; i++)
+        {
+            long start = Stopwatch.GetTimestamp();
+            await bus.PublishRawAsync(RawPayload, "application/octet-stream", CancellationToken.None);
+            latencies.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+            await Task.Delay(20, CancellationToken.None);
+        }
+
+        await stop.CancelAsync();
+        await Task.WhenAll(competitors);
+        latencies.Max().Should().BeLessThan(
+            2_000, "a late writer queues behind the writers already waiting, not behind new ones");
+        await bus.DisposeAsync();
     }
 
     [Theory]
@@ -644,11 +860,168 @@ public sealed class PublishBackpressureTests
             waiting.Should().OnlyContain(t => t.IsFaulted && t.Exception!.InnerException is ChannelClosedException);
             bus.PendingBytes.Should().Be(3);
             Volatile.Read(ref counters.PendingSum).Should().Be(1);
+            bus.BlockedWriterCount.Should().Be(0);
+        }
+    }
+
+    /// <summary>Reads the process-wide heap size, so it runs in the non-parallel allocation collection.</summary>
+    [Collection(AllocationGateIsolation.Name)]
+    public sealed class StalledTransportMemoryTests
+    {
+        [Fact]
+        public async Task PublishRawAsync_CancelledRetriesWhileTransportIsStalled_KeepMemoryBounded()
+        {
+            const int retries = 100_000;
+            const int capacity = 10;
+            var (bus, adapter) = CreateBus(maxPendingPublishes: capacity, maxPendingBytes: 1 << 20,
+                fullMode: BoundedChannelFullMode.Wait);
+            TaskCompletionSource transport = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            adapter.SendBatchAsync(Arg.Any<IReadOnlyList<OutboundMessage>>(), Arg.Any<CancellationToken>())
+                .Returns(async _ =>
+                {
+                    await transport.Task;
+                    return (IReadOnlyList<SendResult>)[];
+                });
+            bus.StartPublishing();
+            await WriteOnceAsync(bus, "PublishRaw");
+            await WaitUntilAsync(() => SentCount(adapter) == 1, TimeSpan.FromSeconds(5));
+            for (int i = 0; i < capacity; i++)
+                await WriteOnceAsync(bus, "PublishRaw");
+
+            async Task RetryAsync(int count)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    using CancellationTokenSource cts = new();
+                    // Every other retry has an empty body, which the byte budget cannot bound.
+                    Task write = bus.PublishRawAsync(
+                        i % 2 == 0 ? ReadOnlyMemory<byte>.Empty : RawPayload, "application/octet-stream", cts.Token);
+                    await cts.CancelAsync();
+                    try
+                    {
+                        await write;
+                        Assert.Fail("the channel is full and the transport is stalled");
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                }
+            }
+
+            await RetryAsync(2_000); // warm-up
+            await RetryAsync(retries);
+            long afterFirst = GC.GetTotalMemory(forceFullCollection: true);
+            await RetryAsync(retries);
+            long afterSecond = GC.GetTotalMemory(forceFullCollection: true);
+
+            // A leak grows with every retry: a retained waiter is about 0.3 KB, so 30 MB per step. The heap size is
+            // read inside a busy test process, whose own noise is several MB, hence a bound of 20 MB.
+            long secondStep = afterSecond - afterFirst;
+            secondStep.Should().BeLessThan(20_000_000, "no cancelled write may stay behind");
+            bus.BlockedWriterCount.Should().Be(0);
+            bus.PendingBytes.Should().Be(33);
+
+            transport.SetResult();
+            await WaitUntilAsync(() => bus.PendingBytes == 0, TimeSpan.FromSeconds(5));
+            bus.PendingBytes.Should().Be(0);
+            await bus.DisposeAsync();
         }
     }
 
     private static Task PublishIdAsync(BareWireBus bus, int id) =>
         bus.PublishRawAsync(BitConverter.GetBytes(id), "application/octet-stream", CancellationToken.None);
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(1, 4)]
+    [InlineData(2, 4)]
+    [InlineData(4, 16)]
+    public async Task PublishRawAsync_CallerAwaitsEachPublish_MessagesAreSentInCallOrder(int capacity, int callers)
+    {
+        int perCaller = 200_000 / callers;
+        RecordingTransportAdapter transport = new();
+        var (bus, _) = CreateBus(maxPendingPublishes: capacity, transport: transport);
+        bus.StartPublishing();
+
+        await Task.WhenAll(Enumerable.Range(0, callers).Select(caller => Task.Run(async () =>
+        {
+            for (int i = 0; i < perCaller; i++)
+                await PublishIdAsync(bus, (caller << 24) | i);
+        }, CancellationToken.None)));
+        await bus.DisposeAsync();
+
+        transport.SentIds.Should().HaveCount(perCaller * callers);
+        int[] next = new int[callers];
+        int outOfOrder = transport.SentIds.Count(id => (id & 0xFFFFFF) != next[id >> 24]++);
+        outOfOrder.Should().Be(0, "a caller that awaits each publish must see its messages sent in that order");
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_NewWriterWhileOthersAreQueued_NeverOvertakesThem()
+    {
+        const int writes = 200_000;
+        const int burst = 32;
+        RecordingTransportAdapter transport = new();
+        var (bus, _) = CreateBus(maxPendingPublishes: 1, transport: transport);
+        bus.StartPublishing();
+
+        // One caller starts a burst without awaiting, so its calls arrive in id order while the running loop keeps
+        // freeing channel slots that a new writer could take before the queued ones.
+        Task[] pending = new Task[burst];
+        for (int id = 0; id < writes; id++)
+        {
+            pending[id % burst] = PublishIdAsync(bus, id);
+            if (id % burst == burst - 1)
+                await Task.WhenAll(pending);
+        }
+
+        await bus.DisposeAsync();
+
+        transport.SentIds.Should().HaveCount(writes);
+        int next = 0;
+        int outOfOrder = transport.SentIds.Count(id => id != next++);
+        outOfOrder.Should().Be(0, "a new writer queues behind the writers already waiting");
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_ManyBlockedWritesSharingOneLongLivedToken_AreReleasedWhenTheyComplete()
+    {
+        const int writes = 1_000;
+        using CancellationTokenSource longLived = new();
+        var (bus, _) = CreateBus(maxPendingPublishes: 1, transport: new RecordingTransportAdapter());
+
+        WeakReference[] bodies = await PublishBlockedAsync(bus, writes, longLived.Token);
+        await WaitUntilAsync(() => bus.PendingBytes == 0, TimeSpan.FromSeconds(5));
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        // The publisher loop may still hold its last batch (at most 64 messages). A token that keeps its writes holds
+        // all 999 of them.
+        bodies.Count(static b => b.IsAlive).Should()
+            .BeLessThan(100, "a live token must not keep the writes that used it");
+        GC.KeepAlive(longLived);
+        await bus.DisposeAsync();
+
+        static async Task<WeakReference[]> PublishBlockedAsync(BareWireBus bus, int writes, CancellationToken token)
+        {
+            WeakReference[] bodies = new WeakReference[writes];
+            Task[] inFlight = new Task[writes];
+            for (int id = 0; id < writes; id++)
+            {
+                byte[] body = BitConverter.GetBytes(id);
+                bodies[id] = new WeakReference(body);
+                inFlight[id] = bus.PublishRawAsync(body, "application/octet-stream", token);
+            }
+
+            // Loop not started: the first write fills the channel, every other one is blocked.
+            inFlight.Count(static t => !t.IsCompleted).Should().Be(writes - 1);
+            bus.StartPublishing();
+            await Task.WhenAll(inFlight);
+            return bodies;
+        }
+    }
 
     [Fact]
     public async Task DisposeAsync_WriteArrivingDuringTheDrain_SucceedsOnlyWhenSent()

@@ -471,7 +471,8 @@ public sealed class BareWireBusTests
 
         private static readonly IReadOnlyList<SendResult> s_noResults = [];
 
-        private static async Task RunWritersAsync(BareWireBus bus, ReadOnlyMemory<byte> payload)
+        private static async Task RunWritersAsync(
+            BareWireBus bus, ReadOnlyMemory<byte> payload, CancellationToken token)
         {
             Task[] tasks = new Task[Writers];
             for (int w = 0; w < Writers; w++)
@@ -479,17 +480,22 @@ public sealed class BareWireBusTests
                 tasks[w] = Task.Run(async () =>
                 {
                     for (int i = 0; i < PerWriter; i++)
-                        await bus.PublishRawAsync(payload, "application/octet-stream", CancellationToken.None);
-                });
+                        await bus.PublishRawAsync(payload, "application/octet-stream", token);
+                }, CancellationToken.None);
             }
 
             await Task.WhenAll(tasks);
         }
 
-        [Fact]
-        public async Task PublishRawAsync_ManyWritersBlockedInWaitMode_AllocatesBelowTheTargetPerMessage()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PublishRawAsync_ManyWritersBlockedInWaitMode_AllocatesBelowTheTargetPerMessage(
+            bool cancellableToken)
         {
             SkipUnlessBareWireIsOptimized();
+            using CancellationTokenSource cts = new();
+            CancellationToken token = cancellableToken ? cts.Token : CancellationToken.None;
             var (bus, adapter, _) = CreateBus(maxPendingPublishes: 8);
 
             // A slow transport keeps the small channel full, so almost every writer waits for space.
@@ -502,11 +508,11 @@ public sealed class BareWireBusTests
             bus.StartPublishing();
             ReadOnlyMemory<byte> payload = new byte[16];
 
-            await RunWritersAsync(bus, payload); // warm-up: JIT, pools, thread-pool growth
+            await RunWritersAsync(bus, payload, token); // warm-up: JIT, pools, thread-pool growth
 
             GC.Collect();
             long before = GC.GetTotalAllocatedBytes(precise: true);
-            await RunWritersAsync(bus, payload);
+            await RunWritersAsync(bus, payload, token);
             long after = GC.GetTotalAllocatedBytes(precise: true);
 
             long bytesPerMessage = (after - before) / (Writers * PerWriter);

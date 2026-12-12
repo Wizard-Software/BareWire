@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using BareWire.Abstractions;
 using BareWire.Abstractions.Configuration;
@@ -55,11 +54,6 @@ internal sealed partial class BareWireBus : IBus
     private readonly ConcurrentDictionary<OutboundMessage, byte> _bufferedResponses = new(ReferenceEqualityComparer.Instance);
     private int _bufferedResponseCount;
 
-    // Serializes the writers that have to wait for space in a full channel (Wait mode, or a completed channel).
-    // Never disposed: a writer may still be queued on it while the bus shuts down, and disposing would turn its
-    // ChannelClosedException into an ObjectDisposedException that escapes the rollback. SemaphoreSlim holds no
-    // unmanaged resource unless AvailableWaitHandle is used, which it never is.
-    private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly BoundedChannelFullMode _outgoingFullMode;
     private readonly bool _tracksBufferedResponses;
 
@@ -188,6 +182,11 @@ internal sealed partial class BareWireBus : IBus
     /// set the flag), which would falsely report idle. Used only during shutdown (the graceful
     /// drain quiescence check in <see cref="BareWireBusControl.StopAsync"/>) — never on the
     /// per-message publish hot path.
+    /// <para>
+    /// Writers blocked on the full channel need no term of their own: the loop refills the channel
+    /// from their queue before it sends, so a queued writer implies a non-empty channel or a batch
+    /// in flight (see <see cref="AdmitBlockedWriters"/>).
+    /// </para>
     /// </remarks>
     internal bool IsPublishIdle => _outgoingChannel.Reader.Count == 0 && Volatile.Read(ref _batchInFlight) == 0;
 
@@ -447,6 +446,7 @@ internal sealed partial class BareWireBus : IBus
         // The channel completes BEFORE the publisher loop is cancelled: a message that entered the channel is then
         // always seen by the drain. The other way round, a write accepted after the drain would be reported as
         // published and never sent.
+        FailBlockedWriters();
         _outgoingChannel.Writer.TryComplete();
         ReleaseByteSemaphore();
         _publishCts.Cancel();
@@ -506,6 +506,8 @@ internal sealed partial class BareWireBus : IBus
                 {
                     while (batch.Count < maxBatchSize && _outgoingChannel.Reader.TryRead(out OutboundMessage? msg))
                         batch.Add(msg);
+
+                    AdmitBlockedWriters(batch, maxBatchSize);
 
                     if (batch.Count == 0)
                         continue;
@@ -755,57 +757,11 @@ internal sealed partial class BareWireBus : IBus
             Interlocked.Increment(ref _bufferedResponseCount);
         }
 
-        // A writer that holds or queues on the gate is waiting for space: do not overtake it.
-        if (_writeGate.CurrentCount != 0 && writer.TryWrite(outbound))
+        // Lock-free while nobody is queued; a queued writer is waiting for space, so do not overtake it.
+        if (Volatile.Read(ref _waiterCount) == 0 && writer.TryWrite(outbound))
             return new ValueTask<bool>(CompleteOutboundWrite(outbound, metricEndpoint, messageType));
 
-        return AwaitOutboundWriteAsync(writer, outbound, trackedResponse, metricEndpoint, messageType, cancellationToken);
-    }
-
-    // Full channel (Wait mode) or completed channel. The message enters the channel only through TryWrite;
-    // WaitToWriteAsync only waits for space. Pooled builder: a suspended write reuses the state machine box
-    // instead of allocating one per suspension.
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<bool> AwaitOutboundWriteAsync(
-        ChannelWriter<OutboundMessage> writer,
-        OutboundMessage outbound,
-        bool trackedResponse,
-        string metricEndpoint,
-        string messageType,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            // One writer at a time waits for space; the others queue FIFO on the gate. Without it every writer
-            // blocked in WaitToWriteAsync wakes on each read of the publisher loop, and each retry allocates.
-            await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                while (!writer.TryWrite(outbound))
-                {
-                    if (!await writer.WaitToWriteAsync(cancellationToken).ConfigureAwait(false))
-                        throw new ChannelClosedException();
-                }
-            }
-            finally
-            {
-                _writeGate.Release();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // Cancelled while waiting for space: the message never entered the channel.
-            RollbackRefusedWrite(outbound, trackedResponse);
-            throw;
-        }
-        catch (ChannelClosedException)
-        {
-            // The channel was completed by DisposeAsync: the message never entered the channel.
-            RollbackRefusedWrite(outbound, trackedResponse);
-            throw;
-        }
-
-        return CompleteOutboundWrite(outbound, metricEndpoint, messageType);
+        return WriteBlocked(writer, outbound, trackedResponse, metricEndpoint, messageType, cancellationToken);
     }
 
     private bool CompleteOutboundWrite(OutboundMessage outbound, string metricEndpoint, string messageType)
