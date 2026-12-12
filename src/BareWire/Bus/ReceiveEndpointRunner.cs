@@ -36,7 +36,7 @@ internal sealed partial class ReceiveEndpointRunner
     private readonly ISendEndpointProvider _sendEndpointProvider;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly FlowController _flowController;
-    private readonly IBareWireInstrumentation _instrumentation;
+    private readonly GuardedInstrumentation _instrumentation;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
     private readonly ConsumerInvokerFactory.InvokerDelegate[] _invokers;
@@ -198,8 +198,11 @@ internal sealed partial class ReceiveEndpointRunner
         _sendEndpointProvider = sendEndpointProvider;
         _scopeFactory = scopeFactory;
         _flowController = flowController;
-        _instrumentation = instrumentation;
-        _logger = logger;
+
+        // Both call code the runner does not control; an exception of theirs must not change the settlement of a
+        // message or end the consume loop.
+        _logger = new NonThrowingLogger(logger);
+        _instrumentation = new GuardedInstrumentation(instrumentation, _logger);
 
         // Build typed invokers once at startup — no reflection in the hot path.
         _invokers = binding.Consumers
@@ -269,9 +272,8 @@ internal sealed partial class ReceiveEndpointRunner
         // Build retry/DLQ middleware chain (task 8.12).
         List<IMessageMiddleware> middlewares = [];
 
-        ILogger<RetryMiddleware> retryLogger = loggerFactory is not null
-            ? loggerFactory.CreateLogger<RetryMiddleware>()
-            : Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance.CreateLogger<RetryMiddleware>();
+        loggerFactory ??= Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance;
+        NonThrowingLogger<RetryMiddleware> retryLogger = new(loggerFactory.CreateLogger<RetryMiddleware>());
 
         // Per-consumer retry: a consumer's own policy (ConfigureRetry) REPLACES the endpoint-level
         // RetryCount/RetryInterval for that consumer. A null entry means "no consumer policy" and the
@@ -279,7 +281,7 @@ internal sealed partial class ReceiveEndpointRunner
         // endpoint retry. Built once at startup; one prebuilt terminator per consumer (no per-message closure).
         _consumerRetry = binding.Consumers
             .Select(c => RetryPolicyMaterializer.Materialize(c.ConfigureRetry) is { } policy
-                ? new RetryMiddleware(policy, retryLogger, instrumentation, c.MessageType.Name)
+                ? new RetryMiddleware(policy, retryLogger, _instrumentation, c.MessageType.Name)
                 : null)
             .ToArray();
         _hasAnyConsumerRetry = Array.Exists(_consumerRetry, static r => r is not null);
@@ -305,7 +307,7 @@ internal sealed partial class ReceiveEndpointRunner
             string retryMessageTypeTag = _consumerMessageTypeNames.Length == 1
                 ? _consumerMessageTypeNames[0]
                 : "unknown";
-            middlewares.Add(new RetryMiddleware(retryPolicy, retryLogger, instrumentation, retryMessageTypeTag));
+            middlewares.Add(new RetryMiddleware(retryPolicy, retryLogger, _instrumentation, retryMessageTypeTag));
         }
 
         if (delayedRedeliveryPolicy is { LevelCount: > 0 })
@@ -313,19 +315,16 @@ internal sealed partial class ReceiveEndpointRunner
             // Delayed redelivery endpoint: the stage owns the dead-letter log and callback after the pipeline has
             // failed, so DeadLetterMiddleware is not part of the chain at all (one DLQ log per message, written by
             // the stage). A redelivered copy that runs a single attempt skips the endpoint retry as well.
-            _delayedRedeliveryStage = CreateDelayedRedeliveryStage(delayedRedeliveryPolicy);
+            _delayedRedeliveryStage = CreateDelayedRedeliveryStage(delayedRedeliveryPolicy, instrumentation);
             _singleAttemptChain = new MiddlewareChain([]);
             _staticChain = new MiddlewareChain(middlewares);
         }
         else
         {
             // DeadLetterMiddleware logs the error; re-throws so ReceiveEndpointRunner NACKs.
-            ILogger<DeadLetterMiddleware> dlqLogger = loggerFactory is not null
-                ? loggerFactory.CreateLogger<DeadLetterMiddleware>()
-                : Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance.CreateLogger<DeadLetterMiddleware>();
             middlewares.Add(new DeadLetterMiddleware(
                 onDeadLetter: static (_, _) => Task.CompletedTask,
-                dlqLogger));
+                new NonThrowingLogger<DeadLetterMiddleware>(loggerFactory.CreateLogger<DeadLetterMiddleware>())));
 
             _staticChain = new MiddlewareChain(middlewares);
         }
@@ -358,7 +357,8 @@ internal sealed partial class ReceiveEndpointRunner
     /// The <see cref="IDelayedRedeliveryTransport.MaxDelay"/> property is read only after the interface and the
     /// capability flag are confirmed, because an adapter that does not support the feature may throw from it.
     /// </remarks>
-    private DelayedRedeliveryStage CreateDelayedRedeliveryStage(DelayedRedeliveryPolicy policy)
+    private DelayedRedeliveryStage CreateDelayedRedeliveryStage(
+        DelayedRedeliveryPolicy policy, IBareWireInstrumentation instrumentation)
     {
         if (_adapter is not IDelayedRedeliveryTransport transport)
         {
@@ -400,7 +400,7 @@ internal sealed partial class ReceiveEndpointRunner
             onDeadLetter: static (_, _) => Task.CompletedTask,
             _logger,
             _timeProvider,
-            _instrumentation);
+            instrumentation); // unguarded: the stage catches and logs each failure with the ids of its message
     }
 
     internal async Task RunAsync(CancellationToken cancellationToken)

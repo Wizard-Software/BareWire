@@ -12,7 +12,7 @@ namespace BareWire.Abstractions.Observability;
 /// <c>NullInstrumentation</c> implementation is used automatically —
 /// Core operates normally with zero observability overhead.
 /// Implementations must be thread-safe and should not throw. The bus catches an exception thrown while it
-/// publishes, logs such failures at most once a minute and continues without that measurement or span.
+/// publishes or consumes, logs such failures at most once a minute and continues without that measurement or span.
 /// </remarks>
 public interface IBareWireInstrumentation
 {
