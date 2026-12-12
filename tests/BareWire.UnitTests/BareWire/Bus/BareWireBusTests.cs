@@ -301,13 +301,14 @@ public sealed class BareWireBusTests
         instrumentation.Received(2).RecordPublish(BareWireBus.ResponseEndpointTag, nameof(BusTestMessage), 9);
         instrumentation.DidNotReceive().RecordPublish("amq.gen-a", Arg.Any<string>(), Arg.Any<int>());
         instrumentation.DidNotReceive().RecordPublish("bw.reply.b", Arg.Any<string>(), Arg.Any<int>());
-        PendingDeltas(instrumentation).GroupBy(static d => d.Endpoint)
-            .Should().AllSatisfy(static g => g.Sum(static d => d.Delta).Should().Be(0));
+        PendingDeltas(instrumentation).Should()
+            .OnlyContain(static d => d.Endpoint == BareWireBus.ResponseEndpointTag);
+        PendingDeltas(instrumentation).Sum(static d => d.Delta).Should().Be(0);
         await bus.DisposeAsync();
     }
 
     [Fact]
-    public async Task SendRawResponseAsync_WhenSent_RecordsPublishUnderBoundedTagAndPendingUnderRoutingKey()
+    public async Task SendRawResponseAsync_WhenSent_RecordsPublishAndPendingUnderOneBoundedTag()
     {
         IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
         var (bus, adapter, _) = CreateBus(instrumentation: instrumentation);
@@ -321,7 +322,8 @@ public sealed class BareWireBusTests
 
         await WaitUntilAsync(() => PendingDeltas(instrumentation).Count == 2 && bus.PendingBytes == 0);
         instrumentation.Received(1).RecordPublish(BareWireBus.ResponseEndpointTag, "raw", 9);
-        PendingDeltas(instrumentation).Should().Equal(("mt-reply", 1), ("mt-reply", -1));
+        PendingDeltas(instrumentation).Should().Equal(
+            (BareWireBus.ResponseEndpointTag, 1), (BareWireBus.ResponseEndpointTag, -1));
         await bus.DisposeAsync();
     }
 

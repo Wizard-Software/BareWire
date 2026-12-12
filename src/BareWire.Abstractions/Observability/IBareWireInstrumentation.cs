@@ -131,8 +131,8 @@ public interface IBareWireInstrumentation
     /// when it is dequeued.
     /// </summary>
     /// <param name="endpoint">
-    /// The routing key of the pending message (an empty string for <c>PublishRawAsync</c>); for a response sent
-    /// with <c>RespondAsync</c> it is the reply queue name.
+    /// The routing key of the pending message (an empty string for <c>PublishRawAsync</c>), or the fixed value
+    /// <c>(reply)</c> for a response sent with <c>RespondAsync</c>.
     /// </param>
     /// <param name="delta">The change in pending publish count.</param>
     void RecordPublishPending(string endpoint, int delta);

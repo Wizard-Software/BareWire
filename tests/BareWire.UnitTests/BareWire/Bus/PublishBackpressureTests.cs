@@ -176,6 +176,7 @@ public sealed class PublishBackpressureTests
     private sealed class PublishCounters
     {
         public int PendingSum;
+        public readonly ConcurrentDictionary<string, int> PendingByEndpoint = new();
         public int Published;
         public readonly ConcurrentQueue<(string Endpoint, string MessageType)> Rejected = new();
     }
@@ -185,8 +186,11 @@ public sealed class PublishBackpressureTests
     // Hand-written because many writers call it at once: an NSubstitute proxy can throw when calls race.
     private sealed class RecordingInstrumentation(PublishCounters counters) : IBareWireInstrumentation
     {
-        public void RecordPublishPending(string endpoint, int delta) =>
+        public void RecordPublishPending(string endpoint, int delta)
+        {
+            counters.PendingByEndpoint.AddOrUpdate(endpoint, delta, (_, sum) => sum + delta);
             Interlocked.Add(ref counters.PendingSum, delta);
+        }
 
         public void RecordPublish(string endpoint, string messageType, int messageSize) =>
             Interlocked.Increment(ref counters.Published);
@@ -310,10 +314,12 @@ public sealed class PublishBackpressureTests
     }
 
     // One response through the typed or the raw response path; both count 3 bytes (payloadBytes: 3 / RawPayload).
-    private static Task RespondOnceAsync(IResponseSendEndpoint replyEndpoint, bool raw) =>
+    private static Task RespondOnceAsync(
+        IResponseSendEndpoint replyEndpoint, bool raw, CancellationToken cancellationToken = default) =>
         raw
-            ? replyEndpoint.SendRawResponseAsync(RawPayload, "application/octet-stream", headerContributor: null)
-            : replyEndpoint.SendResponseAsync(new BusTestMessage("response"));
+            ? replyEndpoint.SendRawResponseAsync(
+                RawPayload, "application/octet-stream", headerContributor: null, cancellationToken)
+            : replyEndpoint.SendResponseAsync(new BusTestMessage("response"), cancellationToken);
 
     [Theory]
     [InlineData(BoundedChannelFullMode.DropWrite, false, nameof(BusTestMessage))]
@@ -354,6 +360,71 @@ public sealed class PublishBackpressureTests
         bus.PendingBytes.Should().Be(0);
         // A fixed tag, never the reply queue name the request sender chose.
         counters.Rejected.Should().ContainSingle().Which.Should().Be(("(reply)", expectedMessageType));
+        counters.PendingByEndpoint.Should().BeEquivalentTo(
+            new Dictionary<string, int> { ["(reply)"] = 0, [typeof(BusTestMessage).FullName!] = 0 });
+
+        await bus.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData("Sent", false)]
+    [InlineData("Sent", true)]
+    [InlineData("TokenAlreadyCancelled", false)]
+    [InlineData("TokenAlreadyCancelled", true)]
+    [InlineData("CancelledWhileBlocked", false)]
+    [InlineData("CancelledWhileBlocked", true)]
+    [InlineData("BusClosedWhileBlocked", false)]
+    [InlineData("BusClosedWhileBlocked", true)]
+    public async Task ResponsePath_EveryOutcome_CountsPendingUnderTheReplyTag(string outcome, bool raw)
+    {
+        PublishCounters counters = new();
+        var (bus, _) = CreateBus(maxPendingPublishes: 1, fullMode: BoundedChannelFullMode.Wait,
+            instrumentation: CreateRecordingInstrumentation(counters), payloadBytes: 3);
+        // The sender of the request chooses the reply queue name, so it must not reach a metric tag.
+        var replyEndpoint = (IResponseSendEndpoint)await bus.GetSendEndpoint(
+            new Uri("queue://localhost/chosen-by-the-sender?correlation-id=1"));
+
+        using CancellationTokenSource cts = new();
+        switch (outcome)
+        {
+            case "Sent":
+                await RespondOnceAsync(replyEndpoint, raw, cts.Token);
+                break;
+
+            case "TokenAlreadyCancelled":
+                await cts.CancelAsync();
+                Func<Task> refused = () => RespondOnceAsync(replyEndpoint, raw, cts.Token);
+                await refused.Should().ThrowAsync<OperationCanceledException>();
+                break;
+
+            case "CancelledWhileBlocked":
+                await RespondOnceAsync(replyEndpoint, raw, cts.Token); // loop not started: the channel is full
+                Task cancelled = RespondOnceAsync(replyEndpoint, raw, cts.Token);
+                await cts.CancelAsync();
+                await ((Func<Task>)(() => cancelled)).Should().ThrowAsync<OperationCanceledException>();
+                break;
+
+            case "BusClosedWhileBlocked":
+                await RespondOnceAsync(replyEndpoint, raw, cts.Token); // loop not started: the channel is full
+                Task late = RespondOnceAsync(replyEndpoint, raw, cts.Token);
+                await bus.DisposeAsync();
+                await ((Func<Task>)(() => late)).Should().ThrowAsync<ChannelClosedException>();
+                break;
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(outcome), outcome, null);
+        }
+
+        // A closed bus whose loop never ran keeps the first response in the channel; only the blocked one is undone.
+        int expectedPending = outcome == "BusClosedWhileBlocked" ? 1 : 0;
+        if (expectedPending == 0)
+            bus.StartPublishing();
+
+        await WaitUntilAsync(
+            () => Volatile.Read(ref counters.PendingSum) == expectedPending, TimeSpan.FromSeconds(5));
+
+        counters.PendingByEndpoint.Should().BeEquivalentTo(
+            new Dictionary<string, int> { ["(reply)"] = expectedPending });
 
         await bus.DisposeAsync();
     }
@@ -430,23 +501,6 @@ public sealed class PublishBackpressureTests
         counters.Rejected.Should().BeEmpty();
 
         await bus.DisposeAsync();
-    }
-
-    [Theory]
-    [InlineData(BoundedChannelFullMode.DropNewest)]
-    [InlineData(BoundedChannelFullMode.DropOldest)]
-    public async Task ResponsePath_BusDisposedWithBufferedResponse_ForgetsTheResponse(BoundedChannelFullMode fullMode)
-    {
-        var (bus, _) = CreateBus(maxPendingPublishes: 1, fullMode: fullMode, payloadBytes: 3);
-        var replyEndpoint = (IResponseSendEndpoint)await bus.GetSendEndpoint(
-            new Uri("rabbitmq://localhost/bw.reply.client-1"));
-
-        await RespondOnceAsync(replyEndpoint, raw: false); // loop never started: the response stays buffered
-        bus.BufferedResponseCount.Should().Be(1);
-
-        await bus.DisposeAsync();
-
-        bus.BufferedResponseCount.Should().Be(0);
     }
 
     [Fact]

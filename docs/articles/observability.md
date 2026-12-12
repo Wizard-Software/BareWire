@@ -54,10 +54,8 @@ BareWire emits the following metrics via OpenTelemetry:
 The `endpoint` tag of `barewire.messages.published`, `barewire.message.size`, `barewire.publish.pending` and
 `barewire.publish.rejected` is the routing key of the message (an empty string for `PublishRawAsync`). A request
 client reports the routing key resolved for the request type, also for publish-style requests, and never the exchange
-name. Responses sent with `RespondAsync` are counted in `barewire.messages.published` and `barewire.publish.rejected`
-under the fixed value `(reply)`: the reply queue name is unique per request client (`amq.gen-*`, `bw.reply.*`) and
-would create one series per client.
-`barewire.publish.pending` uses the reply queue name for a response and returns to zero once the response has been sent.
+name. Responses sent with `RespondAsync` are counted in all four under the fixed value `(reply)`: the reply queue name
+is unique per request client (`amq.gen-*`, `bw.reply.*`) and would create one series per client.
 
 ### Delayed redelivery
 

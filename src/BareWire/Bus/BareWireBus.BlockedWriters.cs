@@ -34,10 +34,8 @@ internal sealed partial class BareWireBus
     // Slow path of a write that found the channel full (or completed). The queue is FIFO: a writer only tries the
     // channel itself when nobody is queued.
     private ValueTask<bool> WriteBlocked(
-        ChannelWriter<OutboundMessage> writer,
-        OutboundMessage outbound,
-        bool trackedResponse,
-        string metricEndpoint,
+        ChannelWriter<OutgoingMessage> writer,
+        OutgoingMessage outgoing,
         string messageType,
         CancellationToken cancellationToken)
     {
@@ -51,7 +49,7 @@ internal sealed partial class BareWireBus
             if (!closed)
             {
                 Interlocked.Increment(ref _waiterCount);
-                if (_waitHead is null && writer.TryWrite(outbound))
+                if (_waitHead is null && writer.TryWrite(outgoing))
                 {
                     Interlocked.Decrement(ref _waiterCount);
                     written = true;
@@ -60,19 +58,19 @@ internal sealed partial class BareWireBus
                 {
                     // DisposeAsync sets _disposed and then takes the lock to fail the queue, so a writer that joins
                     // here is always found by it.
-                    waiter = new BlockedWriter(this, outbound, trackedResponse, cancellationToken);
+                    waiter = new BlockedWriter(this, outgoing, cancellationToken);
                     Enqueue(waiter);
                 }
             }
         }
 
         if (written)
-            return new ValueTask<bool>(CompleteOutboundWrite(outbound, metricEndpoint, messageType));
+            return new ValueTask<bool>(CompleteOutboundWrite(outgoing, messageType));
 
         if (closed)
         {
             // The channel is completed: the message never entered it.
-            RollbackRefusedWrite(outbound, trackedResponse);
+            RollbackRefusedWrite(outgoing);
             return ValueTask.FromException<bool>(new ChannelClosedException());
         }
 
@@ -117,7 +115,7 @@ internal sealed partial class BareWireBus
     // On return the queue is empty or the channel is full, so WaitToReadAsync cannot sleep on a queued writer. Every
     // message passes through the channel: putting one straight into the batch could overtake a message the same caller
     // wrote to the channel after the loop had read it empty.
-    private void AdmitBlockedWriters(List<OutboundMessage> batch, int maxBatchSize)
+    private void AdmitBlockedWriters(List<OutgoingMessage> batch, int maxBatchSize)
     {
         // Full fence: pairs with the Interlocked.Increment in WriteBlocked (see _waiterCount).
         if (Interlocked.CompareExchange(ref _waiterCount, 0, 0) == 0)
@@ -132,7 +130,7 @@ internal sealed partial class BareWireBus
                     Unlink(head);
                     _admitted.Add(head);
                 }
-                else if (batch.Count < maxBatchSize && _outgoingChannel.Reader.TryRead(out OutboundMessage? next))
+                else if (batch.Count < maxBatchSize && _outgoingChannel.Reader.TryRead(out OutgoingMessage next))
                 {
                     batch.Add(next);
                 }
@@ -142,7 +140,7 @@ internal sealed partial class BareWireBus
                 }
             }
 
-            while (batch.Count < maxBatchSize && _outgoingChannel.Reader.TryRead(out OutboundMessage? msg))
+            while (batch.Count < maxBatchSize && _outgoingChannel.Reader.TryRead(out OutgoingMessage msg))
                 batch.Add(msg);
         }
 
@@ -179,7 +177,6 @@ internal sealed partial class BareWireBus
     private sealed class BlockedWriter : IValueTaskSource<bool>
     {
         private readonly BareWireBus _bus;
-        private readonly bool _trackedResponse;
         private readonly CancellationToken _cancellationToken;
         private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = true };
         private CancellationTokenRegistration _registration;
@@ -189,16 +186,14 @@ internal sealed partial class BareWireBus
         internal BlockedWriter? Next;
         internal bool Linked;
 
-        internal BlockedWriter(
-            BareWireBus bus, OutboundMessage message, bool trackedResponse, CancellationToken cancellationToken)
+        internal BlockedWriter(BareWireBus bus, OutgoingMessage message, CancellationToken cancellationToken)
         {
             _bus = bus;
             Message = message;
-            _trackedResponse = trackedResponse;
             _cancellationToken = cancellationToken;
         }
 
-        internal OutboundMessage Message { get; }
+        internal OutgoingMessage Message { get; }
 
         internal ValueTask<bool> Arm()
         {
@@ -219,7 +214,7 @@ internal sealed partial class BareWireBus
         {
             try
             {
-                _bus.RollbackRefusedWrite(Message, _trackedResponse);
+                _bus.RollbackRefusedWrite(Message);
             }
             catch (Exception ex)
             {

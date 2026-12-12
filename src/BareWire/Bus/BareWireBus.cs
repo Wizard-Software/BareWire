@@ -34,7 +34,7 @@ internal sealed partial class BareWireBus : IBus
     private readonly IRequestClientFactory? _requestClientFactory;
 
     private readonly ConcurrentDictionary<Uri, ISendEndpoint> _sendEndpoints = new();
-    private readonly Channel<OutboundMessage> _outgoingChannel;
+    private readonly Channel<OutgoingMessage> _outgoingChannel;
     private readonly CancellationTokenSource _publishCts = new();
     private readonly SemaphoreSlim _bytesSemaphore = new(0, 1);
     private readonly TimeSpan _publisherRetryInitialDelay;
@@ -51,15 +51,7 @@ internal sealed partial class BareWireBus : IBus
     private readonly ConcurrentDictionary<OutboundMessage, byte> _droppedWrites = new(ReferenceEqualityComparer.Instance);
     private int _droppedWriteCount;
 
-    // DropNewest/DropOldest only: responses registered for a write and not yet read by the publisher loop, evicted,
-    // rolled back or cleared by DisposeAsync, so the item-dropped callback can tag an evicted response with
-    // ResponseEndpointTag. Bounded by MaxPendingPublishes + one batch of the publisher loop (64) + the number of
-    // response writers between registration and TryWrite.
-    private readonly ConcurrentDictionary<OutboundMessage, byte> _bufferedResponses = new(ReferenceEqualityComparer.Instance);
-    private int _bufferedResponseCount;
-
     private readonly BoundedChannelFullMode _outgoingFullMode;
-    private readonly bool _tracksBufferedResponses;
 
     private Task _publisherTask = Task.CompletedTask;
     // Also closes admission: once set, WaitForByteBudgetAsync lets its waiters through to the completed channel.
@@ -150,10 +142,8 @@ internal sealed partial class BareWireBus : IBus
         Address = new Uri($"barewire://{transportName.ToLowerInvariant()}/bus/{BusId:N}");
 
         _outgoingFullMode = publishFlowControl.FullMode;
-        _tracksBufferedResponses =
-            _outgoingFullMode is BoundedChannelFullMode.DropNewest or BoundedChannelFullMode.DropOldest;
 
-        _outgoingChannel = Channel.CreateBounded<OutboundMessage>(
+        _outgoingChannel = Channel.CreateBounded<OutgoingMessage>(
             new BoundedChannelOptions(publishFlowControl.MaxPendingPublishes)
             {
                 SingleWriter = false,
@@ -213,9 +203,6 @@ internal sealed partial class BareWireBus : IBus
 
     /// <summary>Test-only read of the body bytes currently counted against <c>MaxPendingBytes</c>.</summary>
     internal long PendingBytes => Interlocked.Read(ref _pendingBytes);
-
-    // For tests, like PendingBytes.
-    internal int BufferedResponseCount => Volatile.Read(ref _bufferedResponseCount);
 
     /// <summary>
     /// Gets the number of batches the publish loop has taken from the outgoing channel so far.
@@ -305,7 +292,7 @@ internal sealed partial class BareWireBus : IBus
                 CheckPublishHealthAlert();
 
                 write = WriteOutboundAsync(
-                    _outgoingChannel.Writer, outbound, isResponse: false, routingKey, messageType, cancellationToken);
+                    _outgoingChannel.Writer, new OutgoingMessage(outbound), messageType, cancellationToken);
             }
             finally
             {
@@ -365,12 +352,7 @@ internal sealed partial class BareWireBus : IBus
 
                 _instrumentation.RecordPublishPending(rawEndpoint, +1);
                 write = WriteOutboundAsync(
-                    _outgoingChannel.Writer,
-                    outbound,
-                    isResponse: false,
-                    rawEndpoint,
-                    rawMessageType,
-                    cancellationToken);
+                    _outgoingChannel.Writer, new OutgoingMessage(outbound), rawMessageType, cancellationToken);
             }
             finally
             {
@@ -501,12 +483,6 @@ internal sealed partial class BareWireBus : IBus
             LogPublisherLoopError(_logger, ex);
         }
 
-        // Entries the publisher loop never released (no drain, or a failed drain) would otherwise stay with the bus.
-        foreach (KeyValuePair<OutboundMessage, byte> entry in _bufferedResponses)
-        {
-            TryForgetBufferedResponse(entry.Key);
-        }
-
         // _bytesSemaphore is not disposed: publishers still waking up in WaitForByteBudgetAsync would get an
         // ObjectDisposedException. It holds no unmanaged resource (AvailableWaitHandle is never used).
         _publishCts.Dispose();
@@ -528,7 +504,7 @@ internal sealed partial class BareWireBus : IBus
         ITransportAdapter adapter = _adapter!;
 
         const int maxBatchSize = 64;
-        List<OutboundMessage> batch = new(maxBatchSize);
+        List<OutgoingMessage> batch = new(maxBatchSize);
 
         try
         {
@@ -541,7 +517,7 @@ internal sealed partial class BareWireBus : IBus
 
                 try
                 {
-                    while (batch.Count < maxBatchSize && _outgoingChannel.Reader.TryRead(out OutboundMessage? msg))
+                    while (batch.Count < maxBatchSize && _outgoingChannel.Reader.TryRead(out OutgoingMessage msg))
                         batch.Add(msg);
 
                     AdmitBlockedWriters(batch, maxBatchSize);
@@ -550,9 +526,9 @@ internal sealed partial class BareWireBus : IBus
                         continue;
 
                     // Pass a snapshot so the adapter sees a stable collection even after the batch is cleared.
-                    OutboundMessage[] snapshot = batch.ToArray();
+                    OutboundMessage[] snapshot = TakeSnapshot(batch);
                     await SendBatchWithRetryAsync(adapter, snapshot, ct).ConfigureAwait(false);
-                    DecrementPendingBytes(snapshot);
+                    DecrementPendingBytes(batch);
                     batch.Clear();
                 }
                 finally
@@ -568,17 +544,17 @@ internal sealed partial class BareWireBus : IBus
             using CancellationTokenSource drainCts = new(_shutdownDrainTimeout);
             CancellationToken drainToken = drainCts.Token;
 
-            while (_outgoingChannel.Reader.TryRead(out OutboundMessage? remaining))
+            while (_outgoingChannel.Reader.TryRead(out OutgoingMessage remaining))
             {
                 batch.Add(remaining);
 
                 if (batch.Count >= maxBatchSize)
                 {
-                    OutboundMessage[] drainSnapshot = batch.ToArray();
+                    OutboundMessage[] drainSnapshot = TakeSnapshot(batch);
                     try
                     {
                         await adapter.SendBatchAsync(drainSnapshot, drainToken).ConfigureAwait(false);
-                        DecrementPendingBytes(drainSnapshot);
+                        DecrementPendingBytes(batch);
                     }
                     catch (Exception ex)
                     {
@@ -591,11 +567,11 @@ internal sealed partial class BareWireBus : IBus
 
             if (batch.Count > 0)
             {
-                OutboundMessage[] finalSnapshot = batch.ToArray();
+                OutboundMessage[] finalSnapshot = TakeSnapshot(batch);
                 try
                 {
                     await adapter.SendBatchAsync(finalSnapshot, drainToken).ConfigureAwait(false);
-                    DecrementPendingBytes(finalSnapshot);
+                    DecrementPendingBytes(batch);
                 }
                 catch (Exception ex)
                 {
@@ -603,6 +579,15 @@ internal sealed partial class BareWireBus : IBus
                 }
             }
         }
+    }
+
+    private static OutboundMessage[] TakeSnapshot(List<OutgoingMessage> batch)
+    {
+        OutboundMessage[] snapshot = new OutboundMessage[batch.Count];
+        for (int i = 0; i < snapshot.Length; i++)
+            snapshot[i] = batch[i].Message;
+
+        return snapshot;
     }
 
     // Sends a batch, retrying TRANSIENT transport failures with bounded exponential backoff so a
@@ -755,16 +740,13 @@ internal sealed partial class BareWireBus : IBus
             Interlocked.Decrement(ref _byteBudgetWaiterCount);
     }
 
-    private void DecrementPendingBytes(IReadOnlyList<OutboundMessage> batch)
+    private void DecrementPendingBytes(List<OutgoingMessage> batch)
     {
-        bool forgetResponses = Volatile.Read(ref _bufferedResponseCount) != 0;
         long batchTotalBytes = 0L;
-        foreach (OutboundMessage msg in batch)
+        foreach (OutgoingMessage outgoing in batch)
         {
-            batchTotalBytes += msg.Body.Length;
-            _instrumentation.RecordPublishPending(msg.RoutingKey, -1);
-            if (forgetResponses)
-                TryForgetBufferedResponse(msg);
+            batchTotalBytes += outgoing.Message.Body.Length;
+            _instrumentation.RecordPublishPending(outgoing.MetricEndpoint, -1);
         }
 
         Interlocked.Add(ref _pendingBytes, -batchTotalBytes);
@@ -775,79 +757,66 @@ internal sealed partial class BareWireBus : IBus
 
     // Runs synchronously inside some writer's TryWrite, only in the Drop modes. Reads the mode from
     // _outgoingFullMode, never from the mutable PublishFlowControlOptions. Bookkeeping first, instrumentation last.
-    private void OnOutboundMessageDropped(OutboundMessage dropped)
+    private void OnOutboundMessageDropped(OutgoingMessage dropped)
     {
-        Interlocked.Add(ref _pendingBytes, -dropped.Body.Length);
+        Interlocked.Add(ref _pendingBytes, -dropped.Message.Body.Length);
         ReleaseByteSemaphore();
 
         if (_outgoingFullMode == BoundedChannelFullMode.DropWrite)
         {
             // No instrumentation here: the writer records pending -1 and the rejection in CompleteOutboundWrite.
-            _droppedWrites.TryAdd(dropped, 0);
+            _droppedWrites.TryAdd(dropped.Message, 0);
             Interlocked.Increment(ref _droppedWriteCount);
             return;
         }
 
-        bool isResponse = TryForgetBufferedResponse(dropped);
-        _instrumentation.RecordPublishPending(dropped.RoutingKey, -1);
+        _instrumentation.RecordPublishPending(dropped.MetricEndpoint, -1);
         _instrumentation.RecordPublishRejected(
-            isResponse ? ResponseEndpointTag : dropped.RoutingKey,
-            dropped.Headers.TryGetValue("BW-MessageType", out string? type) ? type : "unknown");
+            dropped.MetricEndpoint,
+            dropped.Message.Headers.TryGetValue("BW-MessageType", out string? type) ? type : "unknown");
     }
 
     // Not async: no state machine and no allocation when TryWrite accepts the message.
     // Returns false when DropWrite discarded this very message; the caller then skips RecordPublish.
     // In the Drop modes TryWrite returns false only for a completed channel.
     private ValueTask<bool> WriteOutboundAsync(
-        ChannelWriter<OutboundMessage> writer,
-        OutboundMessage outbound,
-        bool isResponse,
-        string metricEndpoint,
+        ChannelWriter<OutgoingMessage> writer,
+        OutgoingMessage outgoing,
         string messageType,
         CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
         {
             // WriteAsync used to refuse an already-cancelled token; keep that contract.
-            RollbackRefusedWrite(outbound, trackedResponse: false);
+            RollbackRefusedWrite(outgoing);
             return ValueTask.FromCanceled<bool>(cancellationToken);
         }
 
-        bool trackedResponse = isResponse && _tracksBufferedResponses;
-        if (trackedResponse)
-        {
-            // Registered BEFORE TryWrite: another writer may evict the response as soon as it is in the channel.
-            _bufferedResponses.TryAdd(outbound, 0);
-            Interlocked.Increment(ref _bufferedResponseCount);
-        }
-
         // Lock-free while nobody is queued; a queued writer is waiting for space, so do not overtake it.
-        if (Volatile.Read(ref _waiterCount) == 0 && writer.TryWrite(outbound))
-            return new ValueTask<bool>(CompleteOutboundWrite(outbound, metricEndpoint, messageType));
+        if (Volatile.Read(ref _waiterCount) == 0 && writer.TryWrite(outgoing))
+            return new ValueTask<bool>(CompleteOutboundWrite(outgoing, messageType));
 
-        return WriteBlocked(writer, outbound, trackedResponse, metricEndpoint, messageType, cancellationToken);
+        return WriteBlocked(writer, outgoing, messageType, cancellationToken);
     }
 
-    private bool CompleteOutboundWrite(OutboundMessage outbound, string metricEndpoint, string messageType)
+    private bool CompleteOutboundWrite(OutgoingMessage outgoing, string messageType)
     {
-        if (!TryConsumeDroppedWrite(outbound))
+        if (!TryConsumeDroppedWrite(outgoing.Message))
             return true;
 
-        _instrumentation.RecordPublishPending(outbound.RoutingKey, -1);
-        _instrumentation.RecordPublishRejected(metricEndpoint, messageType);
+        _instrumentation.RecordPublishPending(outgoing.MetricEndpoint, -1);
+        _instrumentation.RecordPublishRejected(outgoing.MetricEndpoint, messageType);
         return false;
     }
 
     // The message never entered the channel. Bookkeeping first, instrumentation last.
     // No RecordPublish and no RecordPublishRejected: nothing was published and nothing was discarded.
-    private void RollbackRefusedWrite(OutboundMessage outbound, bool trackedResponse)
+    private void RollbackRefusedWrite(OutgoingMessage outgoing)
     {
-        Interlocked.Add(ref _pendingBytes, -outbound.Body.Length);
+        Interlocked.Add(ref _pendingBytes, -outgoing.Message.Body.Length);
         ReleaseByteSemaphore();
-        if (trackedResponse)
-            TryForgetBufferedResponse(outbound);
 
-        _instrumentation.RecordPublishPending(outbound.RoutingKey, -1);
+        _instrumentation.RecordPublishPending(outgoing.MetricEndpoint, -1);
     }
 
     private bool TryConsumeDroppedWrite(OutboundMessage outbound)
@@ -859,18 +828,6 @@ internal sealed partial class BareWireBus : IBus
             return false;
 
         Interlocked.Decrement(ref _droppedWriteCount);
-        return true;
-    }
-
-    private bool TryForgetBufferedResponse(OutboundMessage outbound)
-    {
-        if (Volatile.Read(ref _bufferedResponseCount) == 0)
-            return false;
-
-        if (!_bufferedResponses.TryRemove(outbound, out _))
-            return false;
-
-        Interlocked.Decrement(ref _bufferedResponseCount);
         return true;
     }
 
@@ -923,12 +880,25 @@ internal sealed partial class BareWireBus : IBus
         Message = "Error draining outgoing channel during shutdown.")]
     private static partial void LogDrainError(ILogger logger, Exception ex);
 
+    // ── Outgoing channel item ─────────────────────────────────────────────────
+
+    // One item of the outgoing channel: the transport message and whether it is a response. Every pending +1, its -1
+    // and the rejection read the tag from here, so they always agree.
+    private readonly struct OutgoingMessage(OutboundMessage message, bool isResponse = false)
+    {
+        internal OutboundMessage Message { get; } = message;
+
+        // The endpoint tag of the publish metrics. A response goes to a reply queue named by the sender of the
+        // request, so its routing key would let a sender create any number of metric series.
+        internal string MetricEndpoint => isResponse ? ResponseEndpointTag : Message.RoutingKey;
+    }
+
     // ── Inner send-endpoint ───────────────────────────────────────────────────
 
     private sealed class BareWireSendEndpoint : ISendEndpoint, IContributingSendEndpoint, IResponseSendEndpoint
     {
         private readonly ISerializerResolver _serializerResolver;
-        private readonly ChannelWriter<OutboundMessage> _channelWriter;
+        private readonly ChannelWriter<OutgoingMessage> _channelWriter;
         private readonly BareWireBus _bus;
 
         // Span tag value for messaging.destination: scheme, host and path only — never user info or query string
@@ -938,7 +908,7 @@ internal sealed partial class BareWireBus : IBus
         internal BareWireSendEndpoint(
             Uri address,
             ISerializerResolver serializerResolver,
-            ChannelWriter<OutboundMessage> channelWriter,
+            ChannelWriter<OutgoingMessage> channelWriter,
             BareWireBus bus)
         {
             _bus = bus ?? throw new ArgumentNullException(nameof(bus));
@@ -1030,17 +1000,16 @@ internal sealed partial class BareWireBus : IBus
                 // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in DecrementPendingBytes.
                 bool waited = await _bus.WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken)
                     .ConfigureAwait(false);
-                string metricEndpoint = isResponse ? ResponseEndpointTag : outbound.RoutingKey;
+                OutgoingMessage outgoing = new(outbound, isResponse);
                 ValueTask<bool> write;
                 try
                 {
                     Interlocked.Add(ref _bus._pendingBytes, outbound.Body.Length);
 
-                    _bus._instrumentation.RecordPublishPending(outbound.RoutingKey, +1);
+                    _bus._instrumentation.RecordPublishPending(outgoing.MetricEndpoint, +1);
                     _bus.CheckPublishHealthAlert();
 
-                    write = _bus.WriteOutboundAsync(
-                        _channelWriter, outbound, isResponse, metricEndpoint, typeof(T).Name, cancellationToken);
+                    write = _bus.WriteOutboundAsync(_channelWriter, outgoing, typeof(T).Name, cancellationToken);
                 }
                 finally
                 {
@@ -1049,7 +1018,7 @@ internal sealed partial class BareWireBus : IBus
 
                 if (await write.ConfigureAwait(false))
                 {
-                    _bus._instrumentation.RecordPublish(metricEndpoint, typeof(T).Name, outbound.Body.Length);
+                    _bus._instrumentation.RecordPublish(outgoing.MetricEndpoint, typeof(T).Name, outbound.Body.Length);
                 }
             }
             finally
@@ -1133,17 +1102,16 @@ internal sealed partial class BareWireBus : IBus
                 // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in DecrementPendingBytes.
                 bool waited = await _bus.WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken)
                     .ConfigureAwait(false);
-                string metricEndpoint = isResponse ? ResponseEndpointTag : outbound.RoutingKey;
+                OutgoingMessage outgoing = new(outbound, isResponse);
                 ValueTask<bool> write;
                 try
                 {
                     Interlocked.Add(ref _bus._pendingBytes, outbound.Body.Length);
 
-                    _bus._instrumentation.RecordPublishPending(outbound.RoutingKey, +1);
+                    _bus._instrumentation.RecordPublishPending(outgoing.MetricEndpoint, +1);
                     _bus.CheckPublishHealthAlert();
 
-                    write = _bus.WriteOutboundAsync(
-                        _channelWriter, outbound, isResponse, metricEndpoint, "raw", cancellationToken);
+                    write = _bus.WriteOutboundAsync(_channelWriter, outgoing, "raw", cancellationToken);
                 }
                 finally
                 {
@@ -1152,7 +1120,7 @@ internal sealed partial class BareWireBus : IBus
 
                 if (await write.ConfigureAwait(false))
                 {
-                    _bus._instrumentation.RecordPublish(metricEndpoint, "raw", outbound.Body.Length);
+                    _bus._instrumentation.RecordPublish(outgoing.MetricEndpoint, "raw", outbound.Body.Length);
                 }
             }
             finally
