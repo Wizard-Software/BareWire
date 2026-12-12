@@ -34,11 +34,12 @@ public sealed class BareWireMetricsTests : IDisposable
 
         _metrics = new BareWireMetrics(meterFactory);
 
-        // Configure MeterListener to capture all BareWire measurements.
+        // Configure MeterListener to capture every measurement of this test's Meter.
         _listener = new MeterListener();
         _listener.InstrumentPublished = (instrument, listener) =>
         {
-            if (instrument.Meter.Name == "BareWire")
+            // This test's own Meter only: other test classes create "BareWire" meters in parallel.
+            if (ReferenceEquals(instrument.Meter, _meter))
                 listener.EnableMeasurementEvents(instrument);
         };
 
