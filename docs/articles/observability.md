@@ -38,7 +38,7 @@ BareWire emits the following metrics via OpenTelemetry:
 
 | Metric | Description |
 |---|---|
-| `barewire.messages.published` | Counter of messages handed to the transport: `IBus.PublishAsync` and `PublishRawAsync`, `ISendEndpoint.SendAsync` and `SendRawAsync` (including responses sent with `RespondAsync`), and requests sent by the RabbitMQ and in-memory request clients once the transport accepted them |
+| `barewire.messages.published` | Counter of messages the bus accepted for sending: `IBus.PublishAsync` and `PublishRawAsync`, `ISendEndpoint.SendAsync` and `SendRawAsync` (including responses sent with `RespondAsync`), and requests sent by the RabbitMQ and in-memory request clients once the transport accepted them |
 | `barewire.messages.consumed` | Counter of consumed messages |
 | `barewire.publish.intercepted` | Counter of outbound messages captured by an outbound message interceptor (for example the transactional outbox buffering a message published from a consumer). Captured messages are not counted in `barewire.messages.published` |
 | `barewire.message.duration` | Histogram of message processing duration |

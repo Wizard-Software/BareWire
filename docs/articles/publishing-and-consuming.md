@@ -450,3 +450,7 @@ Publish raw byte payloads when you need full control over the wire format:
 ```csharp
 await bus.PublishRawAsync(jsonBytes, "application/json", ct);
 ```
+
+The bus does not copy the payload. The returned task completes when the bus has accepted the message for
+sending, not when the transport has sent it, so do not change the buffer or return it to a pool after the
+call. The same applies to `ISendEndpoint.SendRawAsync`.

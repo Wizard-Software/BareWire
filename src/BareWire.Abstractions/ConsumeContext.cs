@@ -168,7 +168,11 @@ public abstract class ConsumeContext : IPublishEndpoint, ISendEndpointProvider
     /// <typeparam name="T">The response message type. Must be a reference type.</typeparam>
     /// <param name="response">The response message to send.</param>
     /// <param name="cancellationToken">A token to cancel the send operation.</param>
-    /// <returns>A <see cref="Task"/> that completes when the response has been accepted by the transport.</returns>
+    /// <returns>
+    /// A <see cref="Task"/> that completes when the bus has accepted the response for sending. The transport sends it
+    /// later, so a completed task does not confirm delivery, and with a <c>Drop</c> value of
+    /// <see cref="PublishFlowControlOptions.FullMode"/> a full outgoing channel can still discard the response.
+    /// </returns>
     public virtual async Task RespondAsync<T>(T response, CancellationToken cancellationToken = default)
         where T : class
     {
