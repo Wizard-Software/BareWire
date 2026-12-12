@@ -64,7 +64,8 @@ internal sealed partial class BareWireBus : IBus
     private readonly bool _tracksBufferedResponses;
 
     private Task _publisherTask = Task.CompletedTask;
-    private bool _disposed;
+    // Also closes admission: once set, WaitForByteBudgetAsync lets its waiters through to the completed channel.
+    private volatile bool _disposed;
 
     // Set to 1 from just before the first TryRead of a batch until that batch has been sent (or
     // dropped) — see RunPublisherLoopAsync. Combined with the outgoing channel's own Count, this
@@ -439,14 +440,16 @@ internal sealed partial class BareWireBus : IBus
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        // Full fence: pairs with the _disposed check after a wake-up in WaitForByteBudgetAsync.
+        if (Interlocked.Exchange(ref _disposed, true))
             return;
 
-        _disposed = true;
-
-        _publishCts.Cancel();
+        // The channel completes BEFORE the publisher loop is cancelled: a message that entered the channel is then
+        // always seen by the drain. The other way round, a write accepted after the drain would be reported as
+        // published and never sent.
         _outgoingChannel.Writer.TryComplete();
         ReleaseByteSemaphore();
+        _publishCts.Cancel();
 
         try
         {
@@ -467,8 +470,9 @@ internal sealed partial class BareWireBus : IBus
             TryForgetBufferedResponse(entry.Key);
         }
 
+        // _bytesSemaphore is not disposed: publishers still waking up in WaitForByteBudgetAsync would get an
+        // ObjectDisposedException. It holds no unmanaged resource (AvailableWaitHandle is never used).
         _publishCts.Dispose();
-        _bytesSemaphore.Dispose();
     }
 
     public void Dispose()
@@ -674,6 +678,14 @@ internal sealed partial class BareWireBus : IBus
         while (Interlocked.Read(ref _pendingBytes) + bodyLength > _publishFlowControl.MaxPendingBytes)
         {
             await _bytesSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+            if (_disposed)
+            {
+                // The bus is closing: stop waiting and pass the signal on to the next waiter. The write then fails on
+                // the completed channel and rolls back like any other late write.
+                ReleaseByteSemaphore();
+                return;
+            }
         }
     }
 
@@ -852,10 +864,6 @@ internal sealed partial class BareWireBus : IBus
         catch (SemaphoreFullException)
         {
             // Already at max count (1). Another thread beat us — no-op.
-        }
-        catch (ObjectDisposedException)
-        {
-            // Bus is disposing — no-op.
         }
     }
 

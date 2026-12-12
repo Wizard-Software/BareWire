@@ -1,4 +1,6 @@
 using System.Buffers;
+using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Threading.Channels;
@@ -27,7 +29,8 @@ public sealed class PublishBackpressureTests
         BoundedChannelFullMode fullMode = BoundedChannelFullMode.Wait,
         ILogger<BareWireBus>? logger = null,
         IBareWireInstrumentation? instrumentation = null,
-        int payloadBytes = 0)
+        int payloadBytes = 0,
+        ITransportAdapter? transport = null)
     {
         ITransportAdapter adapter = Substitute.For<ITransportAdapter>();
         adapter.TransportName.Returns("test");
@@ -64,7 +67,7 @@ public sealed class PublishBackpressureTests
         };
 
         BareWireBus bus = new(
-            adapter,
+            transport ?? adapter,
             new DefaultSerializerResolver(serializer),
             pipeline,
             flowController,
@@ -177,16 +180,42 @@ public sealed class PublishBackpressureTests
         public readonly ConcurrentQueue<(string Endpoint, string MessageType)> Rejected = new();
     }
 
-    private static IBareWireInstrumentation CreateRecordingInstrumentation(PublishCounters counters)
+    private static RecordingInstrumentation CreateRecordingInstrumentation(PublishCounters counters) => new(counters);
+
+    // Hand-written because many writers call it at once: an NSubstitute proxy can throw when calls race.
+    private sealed class RecordingInstrumentation(PublishCounters counters) : IBareWireInstrumentation
     {
-        IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
-        instrumentation.When(i => i.RecordPublishPending(Arg.Any<string>(), Arg.Any<int>()))
-            .Do(ci => Interlocked.Add(ref counters.PendingSum, ci.ArgAt<int>(1)));
-        instrumentation.When(i => i.RecordPublish(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>()))
-            .Do(_ => Interlocked.Increment(ref counters.Published));
-        instrumentation.When(i => i.RecordPublishRejected(Arg.Any<string>(), Arg.Any<string>()))
-            .Do(ci => counters.Rejected.Enqueue((ci.ArgAt<string>(0), ci.ArgAt<string>(1))));
-        return instrumentation;
+        public void RecordPublishPending(string endpoint, int delta) =>
+            Interlocked.Add(ref counters.PendingSum, delta);
+
+        public void RecordPublish(string endpoint, string messageType, int messageSize) =>
+            Interlocked.Increment(ref counters.Published);
+
+        public void RecordPublishRejected(string endpoint, string messageType) =>
+            counters.Rejected.Enqueue((endpoint, messageType));
+
+        public Activity? StartPublishActivity(string messageType, string destination, Guid messageId) => null;
+
+        public Activity? StartConsumeActivity(
+            string messageType, string endpoint, Guid messageId, IReadOnlyDictionary<string, string> headers) => null;
+
+        public Activity? StartSagaTransitionActivity(
+            string sagaType, string stateFrom, string stateTo, Guid correlationId) => null;
+
+        public Activity? ExtractTraceContext(
+            IReadOnlyDictionary<string, string> headers, string operationName) => null;
+
+        public void InjectTraceContext(Activity? activity, IDictionary<string, string> headers) { }
+
+        public void RecordConsume(string endpoint, string messageType, double durationMs, int messageSize) { }
+
+        public void RecordFailure(string endpoint, string messageType, string errorType) { }
+
+        public void RecordRetryAttempt(string endpoint, string messageType, string errorType) { }
+
+        public void RecordDeadLetter(string endpoint, string messageType) { }
+
+        public void RecordInflight(string endpoint, string messageType, int delta, int bytesDelta) { }
     }
 
     // Messages the adapter received across all SendBatchAsync calls.
@@ -461,6 +490,232 @@ public sealed class PublishBackpressureTests
         counters.Rejected.Should().BeEmpty();
 
         await bus.DisposeAsync();
+    }
+
+    // ── Writers blocked on a full channel ────────────────────────────────────
+
+    private static void RecordSentIds(ITransportAdapter adapter, ConcurrentQueue<int> sent, int delayMs = 0)
+    {
+        adapter.SendBatchAsync(Arg.Any<IReadOnlyList<OutboundMessage>>(), Arg.Any<CancellationToken>())
+            .Returns(async ci =>
+            {
+                foreach (OutboundMessage m in ci.ArgAt<IReadOnlyList<OutboundMessage>>(0))
+                {
+                    if (m.Body.Length == sizeof(int))
+                        sent.Enqueue(BinaryPrimitives.ReadInt32LittleEndian(m.Body.Span));
+                }
+
+                if (delayMs > 0)
+                    await Task.Delay(delayMs, CancellationToken.None);
+                else
+                    await Task.Yield();
+                return (IReadOnlyList<SendResult>)[];
+            });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PublishRawAsync_WaitingForTheByteBudgetWhenBusDisposed_FailsWithChannelClosed(
+        bool cancellableToken)
+    {
+        PublishCounters counters = new();
+        var (bus, _) = CreateBus(maxPendingPublishes: 10, maxPendingBytes: 3, fullMode: BoundedChannelFullMode.Wait,
+            instrumentation: CreateRecordingInstrumentation(counters));
+        using CancellationTokenSource cts = new();
+        CancellationToken token = cancellableToken ? cts.Token : CancellationToken.None;
+        await WriteOnceAsync(bus, "PublishRaw"); // loop never started: this message keeps the whole byte budget
+
+        Task[] waiting = [.. Enumerable.Range(0, 4).Select(_ => WriteOnceAsync(bus, "PublishRaw", token))];
+        waiting.Should().OnlyContain(t => !t.IsCompleted, "the byte budget is exhausted");
+
+        await bus.DisposeAsync();
+
+        await Task.WhenAny(Task.WhenAll(waiting), Task.Delay(TimeSpan.FromSeconds(5), CancellationToken.None));
+
+        waiting.Should().OnlyContain(t => t.IsCompleted, "a disposed bus must release every waiting publisher");
+        waiting.Select(t => t.Exception?.InnerException).Should().AllBeOfType<ChannelClosedException>();
+        bus.PendingBytes.Should().Be(3, "only the message that entered the channel is still counted");
+        Volatile.Read(ref counters.PendingSum).Should().Be(1);
+        Volatile.Read(ref counters.Published).Should().Be(1);
+        counters.Rejected.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task PublishRawAsync_DisposeRacesActiveWritersWhileTheLoopRuns_SuccessIffSent(int variant)
+    {
+        const int iterations = 40;
+        const int writers = 24;
+        for (int iteration = 0; iteration < iterations; iteration++)
+        {
+            PublishCounters counters = new();
+            // variant 0: byte budget never limits; 1: tight byte budget as well; 2: cancellable tokens that fire.
+            var (bus, adapter) = CreateBus(maxPendingPublishes: 3, maxPendingBytes: variant == 1 ? 24 : 1 << 20,
+                fullMode: BoundedChannelFullMode.Wait, instrumentation: CreateRecordingInstrumentation(counters));
+            ConcurrentQueue<int> sent = [];
+            RecordSentIds(adapter, sent, delayMs: 1);
+            bus.StartPublishing();
+
+            ConcurrentQueue<int> succeeded = [];
+            int nextId = 0;
+            using CancellationTokenSource stop = new();
+            Task[] tasks = [.. Enumerable.Range(0, writers).Select(w => Task.Run(async () =>
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    int id = Interlocked.Increment(ref nextId);
+                    using CancellationTokenSource cts = new();
+                    if (variant == 2 && w % 3 == 0)
+                        cts.CancelAfter(TimeSpan.FromMilliseconds(1));
+                    try
+                    {
+                        await bus.PublishRawAsync(BitConverter.GetBytes(id), "application/octet-stream", cts.Token);
+                        succeeded.Enqueue(id);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (ChannelClosedException)
+                    {
+                        return;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        return;
+                    }
+                }
+            }, CancellationToken.None))];
+
+            await Task.Delay(2 + iteration % 7, CancellationToken.None);
+            await bus.DisposeAsync();
+            await stop.CancelAsync();
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(20), CancellationToken.None);
+
+            sent.Order().Should().Equal(succeeded.Order(),
+                $"a write succeeded iff it was sent (variant {variant}, iteration {iteration})");
+            bus.PendingBytes.Should().Be(0);
+            Volatile.Read(ref counters.PendingSum).Should().Be(0);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    [InlineData(7)]
+    public async Task DisposeAsync_WithExhaustedByteBudgetAndBlockedWriters_NeverHangs(int run)
+    {
+        const int disposals = 300;
+        for (int i = 0; i < disposals; i++)
+        {
+            PublishCounters counters = new();
+            var (bus, _) = CreateBus(maxPendingPublishes: 1, maxPendingBytes: 6, fullMode: BoundedChannelFullMode.Wait,
+                instrumentation: CreateRecordingInstrumentation(counters));
+            using CancellationTokenSource cts = new();
+            await WriteOnceAsync(bus, "PublishRaw"); // fills the channel; 3 of 6 bytes
+            List<Task> waiting = [];
+            for (int w = 0; w < 6; w++)
+            {
+                // The second write blocks on the full channel (6 of 6 bytes), the rest on the exhausted budget.
+                CancellationToken token = w % 2 == 0 ? cts.Token : CancellationToken.None;
+                waiting.Add(WriteOnceAsync(bus, "PublishRaw", token));
+            }
+
+            Task dispose = (i + run) % 2 == 0
+                ? bus.DisposeAsync().AsTask()
+                : Task.Run(() => bus.DisposeAsync().AsTask(), CancellationToken.None);
+            await dispose.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+            Task all = Task.WhenAll(waiting);
+            try
+            {
+                await all.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+            }
+            catch (ChannelClosedException)
+            {
+            }
+
+            waiting.Should().OnlyContain(t => t.IsFaulted && t.Exception!.InnerException is ChannelClosedException);
+            bus.PendingBytes.Should().Be(3);
+            Volatile.Read(ref counters.PendingSum).Should().Be(1);
+        }
+    }
+
+    private static Task PublishIdAsync(BareWireBus bus, int id) =>
+        bus.PublishRawAsync(BitConverter.GetBytes(id), "application/octet-stream", CancellationToken.None);
+
+    [Fact]
+    public async Task DisposeAsync_WriteArrivingDuringTheDrain_SucceedsOnlyWhenSent()
+    {
+        TimeSpan limit = TimeSpan.FromSeconds(10);
+        TaskCompletionSource firstSend = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource aborted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource lateWriteDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource lateAtGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim drainEntered = new();
+        using ManualResetEventSlim lateGate = new();
+        Task? late = null;
+        int sends = 0;
+        int activities = 0;
+        bool interleaved = false;
+
+        // The second publish stops past the disposed check and before its write.
+        IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
+        instrumentation.StartPublishActivity(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<Guid>()).Returns(_ =>
+        {
+            if (Interlocked.Increment(ref activities) == 2)
+            {
+                lateAtGate.SetResult();
+                lateGate.Wait(limit);
+            }
+
+            return (Activity?)null;
+        });
+
+        RecordingTransportAdapter transport = new();
+        transport.OnSend = async ct =>
+        {
+            if (Interlocked.Increment(ref sends) > 1)
+            {
+                // The drain: it has already found the channel empty.
+                drainEntered.Set();
+                await lateWriteDone.Task;
+                return;
+            }
+
+            // Runs inside DisposeAsync, while it cancels the publisher loop.
+            ct.Register(() =>
+            {
+                aborted.SetCanceled(ct);
+                bool entered = drainEntered.Wait(limit);
+                lateGate.Set();
+                interleaved = entered && ((IAsyncResult)late!).AsyncWaitHandle.WaitOne(limit);
+                lateWriteDone.SetResult();
+            });
+            firstSend.SetResult();
+            await aborted.Task;
+        };
+
+        var (bus, _) = CreateBus(maxPendingPublishes: 10, instrumentation: instrumentation, transport: transport);
+        bus.StartPublishing();
+        await PublishIdAsync(bus, 1);
+        await firstSend.Task.WaitAsync(limit);
+        late = Task.Run(() => PublishIdAsync(bus, 2), CancellationToken.None);
+        await lateAtGate.Task.WaitAsync(limit);
+
+        await bus.DisposeAsync();
+
+        interleaved.Should().BeTrue("the late write must finish while the drain is running");
+        transport.SentIds.Should().HaveCount(late.IsCompletedSuccessfully ? 2 : 1,
+            "a publish succeeds only when its message is sent");
+        late.Exception!.InnerException.Should().BeOfType<ChannelClosedException>();
+        bus.PendingBytes.Should().Be(0);
     }
 
     private sealed class CapturingLogger : ILogger<BareWireBus>
