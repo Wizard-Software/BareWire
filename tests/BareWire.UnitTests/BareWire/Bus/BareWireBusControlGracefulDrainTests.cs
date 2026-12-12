@@ -609,40 +609,23 @@ public sealed class BareWireBusControlGracefulDrainTests
         transport.SentIds.Order().Should().Equal(Enumerable.Range(0, waiting.Count + 1));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task StopAsync_PublisherGaveUpOnTheByteBudget_DoesNotWaitForIt(bool instrumentationFails)
+    [Fact]
+    public async Task StopAsync_PublisherGaveUpOnTheByteBudget_DoesNotWaitForIt()
     {
         TaskCompletionSource transportReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
         RecordingTransportAdapter transport = new() { OnSend = _ => transportReady.Task };
-        IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
-        int publishes = 0;
-        instrumentation.StartPublishActivity(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<Guid>())
-            .Returns((Activity?)null);
-        instrumentation.When(i => i.RecordPublishPending(Arg.Any<string>(), +1)).Do(_ =>
-        {
-            if (Interlocked.Increment(ref publishes) == 2)
-                throw new InvalidOperationException("instrumentation failed");
-        });
         Harness h = CreateControl(new BusShutdownOptions { DrainTimeout = TimeSpan.FromSeconds(60) },
-            transport: transport, publishFlowControl: s_oneMessageBudget, instrumentation: instrumentation);
+            transport: transport, publishFlowControl: s_oneMessageBudget);
         await h.Control.StartAsync();
         await PublishFourBytesAsync(h.Control, "PublishRaw", 0); // held by the transport: takes the whole byte budget
 
         using CancellationTokenSource cts = new();
         Task waiting = PublishFourBytesAsync(h.Control, "PublishRaw", 1, cts.Token);
         waiting.IsCompleted.Should().BeFalse("the byte budget is exhausted");
-        if (instrumentationFails)
-            transportReady.SetResult(); // grants the budget; the publish then fails before its write
-        else
-            await cts.CancelAsync();
+        await cts.CancelAsync();
 
         Func<Task> publish = () => waiting.WaitAsync(s_limit);
-        if (instrumentationFails)
-            await publish.Should().ThrowAsync<InvalidOperationException>();
-        else
-            await publish.Should().ThrowAsync<OperationCanceledException>();
+        await publish.Should().ThrowAsync<OperationCanceledException>();
 
         Task stopping = h.Control.StopAsync();
         transportReady.TrySetResult();

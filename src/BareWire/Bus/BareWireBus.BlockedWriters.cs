@@ -212,16 +212,7 @@ internal sealed partial class BareWireBus
         // The write was cancelled or the bus closed; the node is already unlinked.
         internal void Fail(Exception exception)
         {
-            try
-            {
-                _bus.RollbackRefusedWrite(Message);
-            }
-            catch (Exception ex)
-            {
-                // Instrumentation failed: surface it to the caller rather than leave the write hanging.
-                exception = ex;
-            }
-
+            _bus.RollbackRefusedWrite(Message);
             _core.SetException(exception);
         }
 

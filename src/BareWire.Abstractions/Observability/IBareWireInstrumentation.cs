@@ -11,7 +11,8 @@ namespace BareWire.Abstractions.Observability;
 /// When <c>BareWire.Observability</c> is not registered, a no-op
 /// <c>NullInstrumentation</c> implementation is used automatically —
 /// Core operates normally with zero observability overhead.
-/// Implementations must be thread-safe.
+/// Implementations must be thread-safe and should not throw. The bus catches an exception thrown while it
+/// publishes, logs such failures at most once a minute and continues without that measurement or span.
 /// </remarks>
 public interface IBareWireInstrumentation
 {

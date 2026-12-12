@@ -26,8 +26,8 @@ internal sealed partial class BareWireBus : IBus
     private readonly MessagePipeline _pipeline;
     private readonly FlowController _flowController;
     private readonly PublishFlowControlOptions _publishFlowControl;
-    private readonly ILogger<BareWireBus> _logger;
-    private readonly IBareWireInstrumentation _instrumentation;
+    private readonly NonThrowingLogger<BareWireBus> _logger;
+    private readonly GuardedInstrumentation _instrumentation;
     private readonly IOutboundMessageInterceptor? _outboundInterceptor;
     private readonly IRoutingKeyResolver _routingKeyResolver;
     private readonly IExchangeResolver _exchangeResolver;
@@ -110,8 +110,13 @@ internal sealed partial class BareWireBus : IBus
         _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
         _flowController = flowController ?? throw new ArgumentNullException(nameof(flowController));
         _publishFlowControl = publishFlowControl ?? throw new ArgumentNullException(nameof(publishFlowControl));
-        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        _instrumentation = instrumentation ?? throw new ArgumentNullException(nameof(instrumentation));
+        ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(instrumentation);
+
+        // Both call code the bus does not control; an exception of theirs must not break the publish accounting or
+        // end the publisher loop.
+        _logger = new NonThrowingLogger<BareWireBus>(logger);
+        _instrumentation = new GuardedInstrumentation(instrumentation, _logger);
         _routingKeyResolver = routingKeyResolver ?? new RoutingKeyResolver();
         _exchangeResolver = exchangeResolver ?? new ExchangeResolver();
         _requestClientFactory = requestClientFactory;
@@ -306,7 +311,7 @@ internal sealed partial class BareWireBus : IBus
         }
         finally
         {
-            activity?.Dispose();
+            _instrumentation.StopActivity(activity);
         }
     }
 
@@ -366,7 +371,7 @@ internal sealed partial class BareWireBus : IBus
         }
         finally
         {
-            activity?.Dispose();
+            _instrumentation.StopActivity(activity);
         }
     }
 
@@ -1023,7 +1028,7 @@ internal sealed partial class BareWireBus : IBus
             }
             finally
             {
-                activity?.Dispose();
+                _bus._instrumentation.StopActivity(activity);
             }
         }
 
@@ -1125,7 +1130,7 @@ internal sealed partial class BareWireBus : IBus
             }
             finally
             {
-                activity?.Dispose();
+                _bus._instrumentation.StopActivity(activity);
             }
         }
     }
