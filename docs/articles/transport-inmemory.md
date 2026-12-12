@@ -449,11 +449,15 @@ Watch `barewire.inbox.duplicates` to see how many redeliveries the inbox absorbe
 Stopping the bus drains the in-memory queues before consumers are cancelled:
 
 1. **Drain.** Consumers keep running and publishing still works, so a consumer can emit follow-up
-   events. The drain ends when every queue **with an active consumer** is empty and the publish loop is
-   idle, or when `DrainTimeout` elapses (10 seconds by default), or when the host cancels the stop —
-   whichever comes first. Queues without an active consumer, such as dead-letter queues, do not hold the
-   drain open.
-2. **Cancel consumers.**
+   events. The drain ends when every queue **with an active consumer** is empty, the publish loop is
+   idle and no publisher is waiting for the `PublishFlowControlOptions.MaxPendingBytes` budget, or when
+   `DrainTimeout` elapses (10 seconds by default), or when the host cancels the stop — whichever comes
+   first. Queues without an active consumer, such as dead-letter queues, do not hold the drain open. A
+   publish that can never get the budget, such as a message larger than `MaxPendingBytes`, holds it open
+   until `DrainTimeout` elapses, unless that publish or the stop is cancelled first.
+2. **Cancel consumers.** The stop then waits for running handlers, however long they take, so pass
+   `context.CancellationToken` to every publish made in a handler. A handler blocked in a publish
+   without that token holds the stop until the publish gets space or budget.
 3. **Drop the rest.** Messages still sitting in a queue are dropped with one `Warning` per queue,
    carrying the number of dropped messages, and counted with `reason=drain_dropped`. Sends made after
    this point are not confirmed with `reason=closed`.

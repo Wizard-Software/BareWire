@@ -2,9 +2,11 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Threading.Channels;
 using AwesomeAssertions;
 using BareWire.Abstractions;
 using BareWire.Abstractions.Configuration;
+using BareWire.Abstractions.Observability;
 using BareWire.Abstractions.Pipeline;
 using BareWire.Abstractions.Serialization;
 using BareWire.Abstractions.Topology;
@@ -31,6 +33,7 @@ public sealed class BareWireBusControlGracefulDrainTests
 
     private sealed record DrainProbe(int Value);
     private sealed record FollowUp(int Value);
+    private sealed record FourByteProbe(int Value);
 
     private sealed class DrainProbeConsumer : IConsumer<DrainProbe>
     {
@@ -75,7 +78,8 @@ public sealed class BareWireBusControlGracefulDrainTests
         BusShutdownOptions? shutdownOptions,
         bool withDrainSeam = true,
         ITransportAdapter? transport = null,
-        PublishFlowControlOptions? publishFlowControl = null)
+        PublishFlowControlOptions? publishFlowControl = null,
+        IBareWireInstrumentation? instrumentation = null)
     {
         ITransportAdapter adapter = withDrainSeam
             ? Substitute.For<ITransportAdapter, IGracefulDrainTransport>()
@@ -100,6 +104,9 @@ public sealed class BareWireBusControlGracefulDrainTests
         IMessageSerializer serializer = Substitute.For<IMessageSerializer>();
         serializer.ContentType.Returns("application/json");
         serializer.When(s => s.Serialize(Arg.Any<object>(), Arg.Any<IBufferWriter<byte>>())).Do(_ => { });
+        serializer.When(s => s.Serialize(Arg.Any<FourByteProbe>(), Arg.Any<IBufferWriter<byte>>()))
+                  .Do(ci => ci.ArgAt<IBufferWriter<byte>>(1)
+                      .Write(BitConverter.GetBytes(ci.ArgAt<FourByteProbe>(0).Value)));
 
         IDeserializerResolver deserializerResolver = Substitute.For<IDeserializerResolver>();
 
@@ -121,7 +128,7 @@ public sealed class BareWireBusControlGracefulDrainTests
             flowController,
             publishFlowControl ?? new PublishFlowControlOptions(),
             NullLogger<BareWireBus>.Instance,
-            new NullInstrumentation());
+            instrumentation ?? new NullInstrumentation());
 
         BusConfigurator configurator = new();
         configurator.HasInMemoryTransport = true;
@@ -495,6 +502,205 @@ public sealed class BareWireBusControlGracefulDrainTests
 
         CancellationToken consumerTokenFinal = await h.ConsumerTokenReady.Task;
         consumerTokenFinal.IsCancellationRequested.Should().BeTrue();
+    }
+
+    // ── StopAsync and publishers waiting for the byte budget ──────────────────
+
+    private static readonly TimeSpan s_limit = TimeSpan.FromSeconds(10);
+    private static readonly PublishFlowControlOptions s_oneMessageBudget = new() { MaxPendingBytes = sizeof(int) };
+
+    /// <summary>
+    /// Stops one publish between the byte budget and its write: the bus reports pending +1 exactly there.
+    /// </summary>
+    private sealed class PublishHold : IDisposable
+    {
+        private readonly ManualResetEventSlim _gate = new();
+        private readonly TaskCompletionSource _reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _publishes;
+
+        internal PublishHold(int heldPublish)
+        {
+            Instrumentation = Substitute.For<IBareWireInstrumentation>();
+            Instrumentation.StartPublishActivity(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<Guid>())
+                .Returns((Activity?)null);
+            Instrumentation.When(i => i.RecordPublishPending(Arg.Any<string>(), +1)).Do(_ =>
+            {
+                if (Interlocked.Increment(ref _publishes) != heldPublish)
+                    return;
+
+                _reached.SetResult();
+                _gate.Wait(TimeSpan.FromSeconds(60));
+            });
+        }
+
+        internal IBareWireInstrumentation Instrumentation { get; }
+
+        internal Task Reached => _reached.Task.WaitAsync(s_limit);
+
+        internal void Release() => _gate.Set();
+
+        public void Dispose() => _gate.Set();
+    }
+
+    private static async Task PublishFourBytesAsync(
+        BareWireBusControl control, string path, int id, CancellationToken cancellationToken = default)
+    {
+        const string rawType = "application/octet-stream";
+        byte[] body = BitConverter.GetBytes(id);
+        ISendEndpoint endpoint =
+            await control.GetSendEndpoint(new Uri("rabbitmq://localhost/orders"), cancellationToken);
+        Task publish = path switch
+        {
+            "Publish" => control.PublishAsync(new FourByteProbe(id), cancellationToken),
+            "PublishRaw" => control.PublishRawAsync(body, rawType, cancellationToken),
+            "SendRaw" => endpoint.SendRawAsync(body, rawType, cancellationToken),
+            "Send" => endpoint.SendAsync(new FourByteProbe(id), cancellationToken),
+            _ => throw new ArgumentOutOfRangeException(nameof(path), path, null),
+        };
+        await publish;
+    }
+
+    [Theory]
+    [InlineData("Publish", false)]
+    [InlineData("Publish", true)]
+    [InlineData("PublishRaw", false)]
+    [InlineData("PublishRaw", true)]
+    [InlineData("SendRaw", false)]
+    [InlineData("SendRaw", true)]
+    [InlineData("Send", false)]
+    [InlineData("Send", true)]
+    public async Task StopAsync_PublishersWaitingForTheByteBudget_AreSentBeforeTheBusCloses(
+        string path, bool budgetGranted)
+    {
+        // budgetGranted: false — the publishers still wait for the budget while the publish loop is idle;
+        // true — the only one has been granted the budget and has not written its message yet.
+        using PublishHold hold = new(heldPublish: budgetGranted ? 2 : 1);
+        TaskCompletionSource transportReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        RecordingTransportAdapter transport = new() { OnSend = _ => transportReady.Task };
+        Harness h = CreateControl(shutdownOptions: null, transport: transport, publishFlowControl: s_oneMessageBudget,
+            instrumentation: hold.Instrumentation);
+        await h.Control.StartAsync();
+
+        // Takes the whole byte budget: held before its write, or held by the transport.
+        Task first = Task.Run(() => PublishFourBytesAsync(h.Control, "PublishRaw", 0));
+        if (budgetGranted)
+            await first.WaitAsync(s_limit);
+        else
+            await hold.Reached;
+
+        using CancellationTokenSource cts = new();
+        List<Task> waiting = [PublishFourBytesAsync(h.Control, path, 1, cts.Token)];
+        if (!budgetGranted)
+            waiting.Add(PublishFourBytesAsync(h.Control, path, 2));
+        waiting.Should().OnlyContain(t => !t.IsCompleted, "the byte budget is exhausted");
+
+        Task stopping = h.Control.StopAsync();
+        transportReady.SetResult();
+        await hold.Reached;
+        await Task.WhenAny(stopping, Task.Delay(300, CancellationToken.None));
+        bool stoppedTooEarly = stopping.IsCompleted;
+
+        hold.Release();
+        await stopping.WaitAsync(s_limit);
+        await Task.WhenAll([first, .. waiting]).ContinueWith(static _ => { }, TaskScheduler.Default).WaitAsync(s_limit);
+
+        stoppedTooEarly.Should().BeFalse("a publisher is still waiting for the byte budget or about to write");
+        waiting.Should().OnlyContain(t => t.IsCompletedSuccessfully);
+        transport.SentIds.Order().Should().Equal(Enumerable.Range(0, waiting.Count + 1));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StopAsync_PublisherGaveUpOnTheByteBudget_DoesNotWaitForIt(bool instrumentationFails)
+    {
+        TaskCompletionSource transportReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        RecordingTransportAdapter transport = new() { OnSend = _ => transportReady.Task };
+        IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
+        int publishes = 0;
+        instrumentation.StartPublishActivity(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<Guid>())
+            .Returns((Activity?)null);
+        instrumentation.When(i => i.RecordPublishPending(Arg.Any<string>(), +1)).Do(_ =>
+        {
+            if (Interlocked.Increment(ref publishes) == 2)
+                throw new InvalidOperationException("instrumentation failed");
+        });
+        Harness h = CreateControl(new BusShutdownOptions { DrainTimeout = TimeSpan.FromSeconds(60) },
+            transport: transport, publishFlowControl: s_oneMessageBudget, instrumentation: instrumentation);
+        await h.Control.StartAsync();
+        await PublishFourBytesAsync(h.Control, "PublishRaw", 0); // held by the transport: takes the whole byte budget
+
+        using CancellationTokenSource cts = new();
+        Task waiting = PublishFourBytesAsync(h.Control, "PublishRaw", 1, cts.Token);
+        waiting.IsCompleted.Should().BeFalse("the byte budget is exhausted");
+        if (instrumentationFails)
+            transportReady.SetResult(); // grants the budget; the publish then fails before its write
+        else
+            await cts.CancelAsync();
+
+        Func<Task> publish = () => waiting.WaitAsync(s_limit);
+        if (instrumentationFails)
+            await publish.Should().ThrowAsync<InvalidOperationException>();
+        else
+            await publish.Should().ThrowAsync<OperationCanceledException>();
+
+        Task stopping = h.Control.StopAsync();
+        transportReady.TrySetResult();
+
+        await stopping.WaitAsync(s_limit); // far below DrainTimeout
+        transport.SentIds.Should().Equal(0);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StopAsync_ByteBudgetIsNeverFreed_StopsAtTheDrainTimeoutOrWhenTheCallerCancels(bool callerCancels)
+    {
+        TimeSpan stopAfter = TimeSpan.FromMilliseconds(300);
+        using PublishHold hold = new(heldPublish: 1);
+        Harness h = CreateControl(
+            new BusShutdownOptions { DrainTimeout = callerCancels ? TimeSpan.FromSeconds(60) : stopAfter },
+            transport: new RecordingTransportAdapter(), publishFlowControl: s_oneMessageBudget,
+            instrumentation: hold.Instrumentation);
+        await h.Control.StartAsync();
+        Task holder = Task.Run(() => PublishFourBytesAsync(h.Control, "PublishRaw", 0));
+        await hold.Reached; // keeps the whole byte budget until the end of the test
+        Task waiting = PublishFourBytesAsync(h.Control, "PublishRaw", 1);
+
+        using CancellationTokenSource stopToken = new();
+        long start = Stopwatch.GetTimestamp();
+        if (callerCancels)
+            stopToken.CancelAfter(stopAfter);
+        await h.Control.StopAsync(stopToken.Token).WaitAsync(s_limit);
+
+        Stopwatch.GetElapsedTime(start).Should()
+            .BeGreaterThan(stopAfter * 0.8, "the stop waits for the publisher first");
+        Func<Task> publish = () => waiting.WaitAsync(s_limit);
+        await publish.Should().ThrowAsync<ChannelClosedException>();
+        hold.Release();
+        Func<Task> held = () => holder.WaitAsync(s_limit);
+        await held.Should().ThrowAsync<ChannelClosedException>();
+    }
+
+    [Fact]
+    public async Task StopAsync_WithoutDrainTransport_DoesNotWaitForPublishersWaitingForTheByteBudget()
+    {
+        using PublishHold hold = new(heldPublish: 1);
+        Harness h = CreateControl(new BusShutdownOptions { DrainTimeout = TimeSpan.FromSeconds(60) },
+            withDrainSeam: false, publishFlowControl: s_oneMessageBudget, instrumentation: hold.Instrumentation);
+        await h.Control.StartAsync();
+        Task holder = Task.Run(() => PublishFourBytesAsync(h.Control, "PublishRaw", 0));
+        await hold.Reached; // keeps the whole byte budget until the end of the test
+        Task waiting = PublishFourBytesAsync(h.Control, "PublishRaw", 1);
+        waiting.IsCompleted.Should().BeFalse("the byte budget is exhausted");
+
+        await h.Control.StopAsync().WaitAsync(s_limit); // far below DrainTimeout
+
+        Func<Task> publish = () => waiting.WaitAsync(s_limit);
+        await publish.Should().ThrowAsync<ChannelClosedException>();
+        hold.Release();
+        Func<Task> held = () => holder.WaitAsync(s_limit);
+        await held.Should().ThrowAsync<ChannelClosedException>();
     }
 
     /// <summary>Keeps every pool thread busy, so it runs in the non-parallel collection.</summary>

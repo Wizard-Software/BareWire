@@ -41,6 +41,10 @@ internal sealed partial class BareWireBus : IBus
     private readonly int _publisherMaxSendAttempts;
     private long _pendingBytes;
 
+    // Publishers that found the byte budget exhausted: counted from before their first wait until their message is in
+    // the outgoing channel or in the blocked-writer queue, or until they give up. Read only by IsPublishIdle.
+    private int _byteBudgetWaiterCount;
+
     // DropWrite only: the message a writer is writing that the full channel discarded. The item-dropped callback adds
     // the entry inside this writer's TryWrite and the same writer removes it right after, so there is at most one
     // entry per concurrent writer.
@@ -169,11 +173,17 @@ internal sealed partial class BareWireBus : IBus
     }
 
     /// <summary>
-    /// Gets a value indicating whether the publish loop currently has no work: the outgoing
-    /// channel is empty AND no batch is in flight (being handed to the transport adapter).
+    /// Gets a value indicating whether the publish loop currently has no work: no publisher waits
+    /// for the byte budget, the outgoing channel is empty AND no batch is in flight (being handed
+    /// to the transport adapter).
     /// </summary>
     /// <remarks>
-    /// The channel's <c>Count</c> is read FIRST, then <see cref="_batchInFlight"/> — in that
+    /// <see cref="_byteBudgetWaiterCount"/> is read FIRST: a publisher leaves it only after its
+    /// message is in the channel or in the blocked-writer queue, so a publisher missing from the
+    /// count has already handed its message over to what is read next. Reading it later could
+    /// miss a message written between the two reads.
+    /// <para>
+    /// Then the channel's <c>Count</c> is read, then <see cref="_batchInFlight"/> — in that
     /// order. The publish loop sets <see cref="_batchInFlight"/> to 1 BEFORE the first
     /// <c>TryRead</c> of a batch, so there is no instant where a message has left the channel
     /// (decrementing <c>Count</c>) without <see cref="_batchInFlight"/> already reflecting that a
@@ -182,13 +192,17 @@ internal sealed partial class BareWireBus : IBus
     /// set the flag), which would falsely report idle. Used only during shutdown (the graceful
     /// drain quiescence check in <see cref="BareWireBusControl.StopAsync"/>) — never on the
     /// per-message publish hot path.
+    /// </para>
     /// <para>
     /// Writers blocked on the full channel need no term of their own: the loop refills the channel
     /// from their queue before it sends, so a queued writer implies a non-empty channel or a batch
     /// in flight (see <see cref="AdmitBlockedWriters"/>).
     /// </para>
     /// </remarks>
-    internal bool IsPublishIdle => _outgoingChannel.Reader.Count == 0 && Volatile.Read(ref _batchInFlight) == 0;
+    internal bool IsPublishIdle =>
+        Volatile.Read(ref _byteBudgetWaiterCount) == 0
+        && _outgoingChannel.Reader.Count == 0
+        && Volatile.Read(ref _batchInFlight) == 0;
 
     /// <summary>
     /// Constant, bounded value of the <c>endpoint</c> metric tag for responses sent through
@@ -281,15 +295,24 @@ internal sealed partial class BareWireBus : IBus
             if (_outboundInterceptor is { IsCapturing: true } && TryIntercept(outbound, messageType))
                 return;
 
-            await WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
-            Interlocked.Add(ref _pendingBytes, outbound.Body.Length);
+            bool waited = await WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
+            ValueTask<bool> write;
+            try
+            {
+                Interlocked.Add(ref _pendingBytes, outbound.Body.Length);
 
-            _instrumentation.RecordPublishPending(routingKey, +1);
-            CheckPublishHealthAlert();
+                _instrumentation.RecordPublishPending(routingKey, +1);
+                CheckPublishHealthAlert();
 
-            if (await WriteOutboundAsync(
-                    _outgoingChannel.Writer, outbound, isResponse: false, routingKey, messageType, cancellationToken)
-                .ConfigureAwait(false))
+                write = WriteOutboundAsync(
+                    _outgoingChannel.Writer, outbound, isResponse: false, routingKey, messageType, cancellationToken);
+            }
+            finally
+            {
+                LeaveByteBudgetWait(waited);
+            }
+
+            if (await write.ConfigureAwait(false))
             {
                 _instrumentation.RecordPublish(routingKey, messageType, outbound.Body.Length);
             }
@@ -334,13 +357,27 @@ internal sealed partial class BareWireBus : IBus
             if (_outboundInterceptor is { IsCapturing: true } && TryInterceptRaw(outbound, rawMessageType))
                 return;
 
-            await WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
-            Interlocked.Add(ref _pendingBytes, outbound.Body.Length);
+            bool waited = await WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
+            ValueTask<bool> write;
+            try
+            {
+                Interlocked.Add(ref _pendingBytes, outbound.Body.Length);
 
-            _instrumentation.RecordPublishPending(rawEndpoint, +1);
-            if (await WriteOutboundAsync(
-                    _outgoingChannel.Writer, outbound, isResponse: false, rawEndpoint, rawMessageType, cancellationToken)
-                .ConfigureAwait(false))
+                _instrumentation.RecordPublishPending(rawEndpoint, +1);
+                write = WriteOutboundAsync(
+                    _outgoingChannel.Writer,
+                    outbound,
+                    isResponse: false,
+                    rawEndpoint,
+                    rawMessageType,
+                    cancellationToken);
+            }
+            finally
+            {
+                LeaveByteBudgetWait(waited);
+            }
+
+            if (await write.ConfigureAwait(false))
             {
                 _instrumentation.RecordPublish(rawEndpoint, rawMessageType, outbound.Body.Length);
             }
@@ -672,23 +709,50 @@ internal sealed partial class BareWireBus : IBus
     /// Uses a semaphore as a signal — released by the publisher loop after each batch is sent.
     /// There is an intentional soft-cap: up to one additional message may slip through per cycle.
     /// </summary>
-    private async ValueTask WaitForByteBudgetAsync(long bodyLength, CancellationToken cancellationToken)
+    /// <returns>
+    /// <see langword="true"/> when the publisher had to wait and is still counted in
+    /// <see cref="_byteBudgetWaiterCount"/>: the caller writes the message, then calls
+    /// <see cref="LeaveByteBudgetWait"/>.
+    /// </returns>
+    private async ValueTask<bool> WaitForByteBudgetAsync(long bodyLength, CancellationToken cancellationToken)
     {
-        if (_publishFlowControl.FullMode != BoundedChannelFullMode.Wait)
-            return;
-
-        while (Interlocked.Read(ref _pendingBytes) + bodyLength > _publishFlowControl.MaxPendingBytes)
+        if (_publishFlowControl.FullMode != BoundedChannelFullMode.Wait
+            || Interlocked.Read(ref _pendingBytes) + bodyLength <= _publishFlowControl.MaxPendingBytes)
         {
-            await _bytesSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return false;
+        }
 
-            if (_disposed)
+        Interlocked.Increment(ref _byteBudgetWaiterCount);
+        try
+        {
+            while (Interlocked.Read(ref _pendingBytes) + bodyLength > _publishFlowControl.MaxPendingBytes)
             {
-                // The bus is closing: stop waiting and pass the signal on to the next waiter. The write then fails on
-                // the completed channel and rolls back like any other late write.
-                ReleaseByteSemaphore();
-                return;
+                await _bytesSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+                if (_disposed)
+                {
+                    // The bus is closing: stop waiting and pass the signal on to the next waiter. The write then
+                    // fails on the completed channel and rolls back like any other late write.
+                    ReleaseByteSemaphore();
+                    break;
+                }
             }
         }
+        catch
+        {
+            // Cancelled: the publisher gives up and its message is never written.
+            Interlocked.Decrement(ref _byteBudgetWaiterCount);
+            throw;
+        }
+
+        return true;
+    }
+
+    // Called once the message is in the channel or in the blocked-writer queue, or the write failed.
+    private void LeaveByteBudgetWait(bool waited)
+    {
+        if (waited)
+            Interlocked.Decrement(ref _byteBudgetWaiterCount);
     }
 
     private void DecrementPendingBytes(IReadOnlyList<OutboundMessage> batch)
@@ -964,16 +1028,26 @@ internal sealed partial class BareWireBus : IBus
                     return;
 
                 // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in DecrementPendingBytes.
-                await _bus.WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
-                Interlocked.Add(ref _bus._pendingBytes, outbound.Body.Length);
-
-                _bus._instrumentation.RecordPublishPending(outbound.RoutingKey, +1);
-                _bus.CheckPublishHealthAlert();
-
+                bool waited = await _bus.WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken)
+                    .ConfigureAwait(false);
                 string metricEndpoint = isResponse ? ResponseEndpointTag : outbound.RoutingKey;
-                if (await _bus.WriteOutboundAsync(
-                        _channelWriter, outbound, isResponse, metricEndpoint, typeof(T).Name, cancellationToken)
-                    .ConfigureAwait(false))
+                ValueTask<bool> write;
+                try
+                {
+                    Interlocked.Add(ref _bus._pendingBytes, outbound.Body.Length);
+
+                    _bus._instrumentation.RecordPublishPending(outbound.RoutingKey, +1);
+                    _bus.CheckPublishHealthAlert();
+
+                    write = _bus.WriteOutboundAsync(
+                        _channelWriter, outbound, isResponse, metricEndpoint, typeof(T).Name, cancellationToken);
+                }
+                finally
+                {
+                    _bus.LeaveByteBudgetWait(waited);
+                }
+
+                if (await write.ConfigureAwait(false))
                 {
                     _bus._instrumentation.RecordPublish(metricEndpoint, typeof(T).Name, outbound.Body.Length);
                 }
@@ -1057,16 +1131,26 @@ internal sealed partial class BareWireBus : IBus
                     return;
 
                 // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in DecrementPendingBytes.
-                await _bus.WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
-                Interlocked.Add(ref _bus._pendingBytes, outbound.Body.Length);
-
-                _bus._instrumentation.RecordPublishPending(outbound.RoutingKey, +1);
-                _bus.CheckPublishHealthAlert();
-
+                bool waited = await _bus.WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken)
+                    .ConfigureAwait(false);
                 string metricEndpoint = isResponse ? ResponseEndpointTag : outbound.RoutingKey;
-                if (await _bus.WriteOutboundAsync(
-                        _channelWriter, outbound, isResponse, metricEndpoint, "raw", cancellationToken)
-                    .ConfigureAwait(false))
+                ValueTask<bool> write;
+                try
+                {
+                    Interlocked.Add(ref _bus._pendingBytes, outbound.Body.Length);
+
+                    _bus._instrumentation.RecordPublishPending(outbound.RoutingKey, +1);
+                    _bus.CheckPublishHealthAlert();
+
+                    write = _bus.WriteOutboundAsync(
+                        _channelWriter, outbound, isResponse, metricEndpoint, "raw", cancellationToken);
+                }
+                finally
+                {
+                    _bus.LeaveByteBudgetWait(waited);
+                }
+
+                if (await write.ConfigureAwait(false))
                 {
                     _bus._instrumentation.RecordPublish(metricEndpoint, "raw", outbound.Body.Length);
                 }
