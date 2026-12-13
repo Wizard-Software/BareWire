@@ -105,6 +105,73 @@ public sealed class BareWireBusControlBlockedHandlerTests
         h.Transport.Settlements.Should().BeEmpty("the broker redelivers an unsettled message");
     }
 
+    public static MatrixTheoryData<bool, bool> OrderedAndSynchronous => new([false, true], [false, true]);
+
+    [Theory]
+    [MemberData(nameof(OrderedAndSynchronous))]
+    public async Task DisposeAsync_WithoutStop_RequeuesTheMessageOfABlockedHandlerAndStopsConsuming(
+        bool ordered, bool synchronous)
+    {
+        // A host whose start fails disposes the bus without stopping it.
+        Scenario scenario = new() { Publishes = 2 };
+        await using Harness h = await Harness.StartAsync(scenario, drains: false, ordered, s_stopAfter);
+        await h.BlockSendsAsync();
+        for (int i = 0; i < 3; i++)
+            await h.DeliverAsync();
+        await scenario.PublishBlocked.WaitAsync(s_limit);
+
+        if (synchronous)
+            h.Control.Dispose();
+        else
+            await h.Control.DisposeAsync();
+
+        long start = Stopwatch.GetTimestamp();
+        while (h.Transport.Settlements.IsEmpty && Stopwatch.GetElapsedTime(start) < s_limit)
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+        await Task.Delay(200, TestContext.Current.CancellationToken); // time for a loop that wrongly keeps consuming
+        h.Transport.Settlements.Should().NotBeEmpty().And.OnlyContain(static a => a == SettlementAction.Requeue);
+        if (!ordered) // an ordered lane still runs the messages it has already taken
+            scenario.Attempts.Should().Be(1, "no further message reaches a handler that can no longer publish");
+    }
+
+    [Fact]
+    public async Task StopAsync_CancellationCallbackOfAHandlerThrows_StillStopsTheBus()
+    {
+        Scenario scenario = new() { Publishes = 2, ThrowsOnCancellation = true };
+        await using Harness h = await Harness.StartAsync(scenario, drains: false, ordered: false, s_stopAfter);
+        await h.BlockSendsAsync();
+        await h.DeliverAsync();
+        await scenario.PublishBlocked.WaitAsync(s_limit);
+
+        await h.Control.StopAsync().WaitAsync(s_limit);
+
+        h.Transport.Settlements.Should().Equal(SettlementAction.Requeue);
+        Func<Task> publish = () => h.Control.PublishRawAsync(new byte[4], "application/octet-stream");
+        await publish.Should().ThrowAsync<ObjectDisposedException>();
+    }
+
+    [Fact]
+    public async Task StopAsync_ConsumersHaveNotStartedYet_DrainsOnlyAfterTheyHave()
+    {
+        // The transport drains only queues somebody consumes, so a drain before that would drop accepted messages.
+        using ManualResetEventSlim consumersMayStart = new();
+        Scenario scenario = new();
+        await using Harness h = await Harness.StartAsync(
+            scenario, drains: true, ordered: false, s_limit, beforeConsume: consumersMayStart.Wait);
+        DrainingTransport transport = (DrainingTransport)h.Transport;
+        await h.DeliverAsync();
+
+        Task stop = h.Control.StopAsync();
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        int drainsBeforeTheStart = transport.DrainCalls;
+        consumersMayStart.Set();
+        await stop.WaitAsync(s_limit, TestContext.Current.CancellationToken);
+
+        drainsBeforeTheStart.Should().Be(0);
+        transport.DrainCalls.Should().BePositive();
+        transport.Settlements.Should().Equal(SettlementAction.Ack);
+    }
+
     private sealed class Scenario
     {
         private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -114,6 +181,8 @@ public sealed class BareWireBusControlBlockedHandlerTests
 
         public TimeSpan WorkBeforePublish { get; init; }
 
+        public bool ThrowsOnCancellation { get; init; }
+
         public Task Started => _started.Task;
 
         public Task PublishBlocked => _publishBlocked.Task;
@@ -122,11 +191,13 @@ public sealed class BareWireBusControlBlockedHandlerTests
 
         public int Attempts { get; private set; }
 
-        public async Task HandleAsync(IPublishEndpoint bus)
+        public async Task HandleAsync(IPublishEndpoint bus, CancellationToken cancellationToken)
         {
             Attempts++;
+            if (ThrowsOnCancellation)
+                cancellationToken.Register(static () => throw new InvalidOperationException("callback"));
             _started.TrySetResult();
-            await Task.Delay(WorkBeforePublish);
+            await Task.Delay(WorkBeforePublish, CancellationToken.None);
             try
             {
                 for (int i = 0; i < Publishes; i++)
@@ -148,7 +219,7 @@ public sealed class BareWireBusControlBlockedHandlerTests
 
     private sealed class ScenarioConsumer(Scenario scenario, IPublishEndpoint bus) : IRawConsumer
     {
-        public Task ConsumeAsync(RawConsumeContext context) => scenario.HandleAsync(bus);
+        public Task ConsumeAsync(RawConsumeContext context) => scenario.HandleAsync(bus, context.CancellationToken);
     }
 
     private class DeliveringTransport : ITransportAdapter
@@ -159,6 +230,8 @@ public sealed class BareWireBusControlBlockedHandlerTests
         private int _sentMessages;
 
         public bool BlockSends { get; set; }
+
+        public Action? BeforeConsume { get; init; }
 
         public Task SendBlocked => _sendBlocked.Task;
 
@@ -195,6 +268,7 @@ public sealed class BareWireBusControlBlockedHandlerTests
             FlowControlOptions flowControl,
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
+            BeforeConsume?.Invoke();
             await foreach (InboundMessage message in _inbound.Reader.ReadAllAsync(cancellationToken))
                 yield return message;
         }
@@ -219,8 +293,15 @@ public sealed class BareWireBusControlBlockedHandlerTests
 
     private sealed class DrainingTransport : DeliveringTransport, IGracefulDrainTransport
     {
+        private int _drainCalls;
+
+        public int DrainCalls => Volatile.Read(ref _drainCalls);
+
         public Task DrainAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
-            => WaitUntilSettledAsync(cancellationToken);
+        {
+            Interlocked.Increment(ref _drainCalls);
+            return WaitUntilSettledAsync(cancellationToken);
+        }
     }
 
     private sealed class KeyOrdering : IConsumerOrderingConfiguration
@@ -275,9 +356,12 @@ public sealed class BareWireBusControlBlockedHandlerTests
             bool ordered,
             TimeSpan drainTimeout,
             TimeSpan? grace = null,
-            int retryCount = 0)
+            int retryCount = 0,
+            Action? beforeConsume = null)
         {
-            DeliveringTransport transport = drains ? new DrainingTransport() : new DeliveringTransport();
+            DeliveringTransport transport = drains
+                ? new DrainingTransport { BeforeConsume = beforeConsume }
+                : new DeliveringTransport { BeforeConsume = beforeConsume };
             FlowController flowController = new(NullLogger<FlowController>.Instance);
             IDeserializerResolver deserializers = Substitute.For<IDeserializerResolver>();
             BareWireBus bus = new(

@@ -40,6 +40,7 @@ internal sealed partial class BareWireBusControl : IBusControl
 
     private readonly object _stateLock = new();
     private readonly List<Task> _consumeTasks = [];
+    private readonly List<Task> _consumersSubscribed = [];
     private CancellationTokenSource? _consumeCts;
     private bool _started;
 
@@ -247,7 +248,18 @@ internal sealed partial class BareWireBusControl : IBusControl
                 configuredMiddleware: _configuredMiddleware,
                 isBusClosed: () => _bus.IsClosed);
 
-            _consumeTasks.Add(Task.Run(() => runner.RunAsync(consumeToken), CancellationToken.None));
+            TaskCompletionSource subscribed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _consumersSubscribed.Add(subscribed.Task);
+            _consumeTasks.Add(Task.Run(
+                () =>
+                {
+                    // The loop reaches the transport before it first yields, so the endpoint has its consumer once
+                    // the call returns.
+                    Task loop = runner.RunAsync(consumeToken);
+                    subscribed.TrySetResult();
+                    return loop;
+                },
+                CancellationToken.None));
         }
 
         LogBusStarted(_logger, _bus.BusId);
@@ -283,7 +295,7 @@ internal sealed partial class BareWireBusControl : IBusControl
         if (_consumeCts is not null)
         {
             CancellationTokenSource consumeCts = _consumeCts;
-            await consumeCts.CancelAsync().ConfigureAwait(false);
+            await CancelConsumersAsync(consumeCts).ConfigureAwait(false);
 
             // A handler that ignores its token may be blocked in a publish that only closing the bus can end, so the
             // wait needs a limit: the caller's token, or DrainTimeout when that token cannot be cancelled.
@@ -309,11 +321,29 @@ internal sealed partial class BareWireBusControl : IBusControl
 
             _consumeCts = null;
             _consumeTasks.Clear();
+            _consumersSubscribed.Clear();
         }
 
         await _bus.DisposeAsync().ConfigureAwait(false);
 
         LogBusStopped(_logger, _bus.BusId);
+    }
+
+    // Never throws: a callback that a handler registered on its token must not keep the bus open.
+    private async Task CancelConsumersAsync(CancellationTokenSource consumeCts)
+    {
+        try
+        {
+            await consumeCts.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // A concurrent StopAsync has already stopped the consumers.
+        }
+        catch (Exception ex)
+        {
+            LogConsumeShutdownError(_logger, ex);
+        }
     }
 
     // Completes once every consumer loop has ended. Never throws, so it may be left behind unobserved.
@@ -372,6 +402,10 @@ internal sealed partial class BareWireBusControl : IBusControl
             // adapter that ignores both its timeout and its token cannot stall shutdown.
             budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             budgetCts.CancelAfter(_drainTimeout);
+
+            // A transport drains only the queues that have a consumer. Right after the start a consumer may not be
+            // there yet, and the messages of its queue would be dropped.
+            await Task.WhenAll(_consumersSubscribed).WaitAsync(budgetCts.Token).ConfigureAwait(false);
 
             while (true)
             {
@@ -647,8 +681,18 @@ internal sealed partial class BareWireBusControl : IBusControl
 
     // ── IAsyncDisposable / IDisposable ────────────────────────────────────────
 
-    public ValueTask DisposeAsync() => _bus.DisposeAsync();
-    public void Dispose() => _bus.Dispose();
+    public async ValueTask DisposeAsync()
+    {
+        // Without StopAsync (a host disposes the services when its start fails) the consumers are still running. They
+        // must not take further messages, and a message whose handler fails because the bus is closed goes back to the
+        // transport only when its consumer is stopping.
+        if (_consumeCts is { } consumeCts)
+            await CancelConsumersAsync(consumeCts).ConfigureAwait(false);
+
+        await _bus.DisposeAsync().ConfigureAwait(false);
+    }
+
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 
     // ── Logger messages ───────────────────────────────────────────────────────
 
@@ -672,8 +716,9 @@ internal sealed partial class BareWireBusControl : IBusControl
     private static partial void LogConsumeShutdownError(ILogger logger, Exception ex);
 
     [LoggerMessage(Level = LogLevel.Warning,
-        Message = "BareWire bus {BusId} closes while a handler is still running: the time limit of the stop was " +
-                  "reached. Publishes of that handler fail and its message is given back to the transport.")]
+        Message = "BareWire bus {BusId} closes before all its consumers have ended: the time limit of the stop was " +
+                  "reached. Publishes of a handler that still runs fail, and its message is given back to the " +
+                  "transport.")]
     private static partial void LogHandlersInterrupted(ILogger logger, Guid busId);
 
     [LoggerMessage(Level = LogLevel.Warning,

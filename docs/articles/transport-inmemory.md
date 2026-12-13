@@ -456,8 +456,8 @@ Stopping the bus drains the in-memory queues before consumers are cancelled:
 2. **Cancel consumers.** The stop then waits for running handlers until the token passed to `StopAsync`
    is cancelled; the host cancels it after `HostOptions.ShutdownTimeout`. Without a cancellable token the
    limit is another `DrainTimeout`. Then the bus closes: a publish a handler is still blocked in fails, and
-   the message of that handler is requeued, not dead-lettered. A handler that still runs 5 seconds later
-   is left behind, so a stop always ends. Pass `context.CancellationToken` to every publish and other
+   the message of that handler is requeued, not dead-lettered. A handler that still runs 5 seconds after the
+   bus has closed is left behind, so a stop always ends. Pass `context.CancellationToken` to every publish and other
    long call made in a handler, so that it ends at once instead of using up this time.
 3. **Drop the rest.** Messages still sitting in a queue are dropped with one `Warning` per queue,
    carrying the number of dropped messages, and counted with `reason=drain_dropped`. Sends made after
