@@ -78,6 +78,7 @@ internal sealed partial class KafkaConsumer : IAsyncDisposable
     private readonly HashSet<TopicPartition> _pausedByTracker = [];
 
     private readonly TimeSpan _settlementBudget;
+    private readonly Func<bool>? _isCallerProcessing;
     private readonly TimeProvider _timeProvider;
     private readonly CancellationToken _adapterShutdownToken;
     private readonly Lock _stopLock = new();
@@ -98,6 +99,7 @@ internal sealed partial class KafkaConsumer : IAsyncDisposable
         bool isRetryOrDlqTopic = false,
         KafkaPartitionCommitTracker? commitTracker = null,
         TimeSpan? settlementBudget = null,
+        Func<bool>? isCallerProcessing = null,
         TimeProvider? timeProvider = null,
         CancellationToken adapterShutdownToken = default)
     {
@@ -118,6 +120,7 @@ internal sealed partial class KafkaConsumer : IAsyncDisposable
         _commitTracker = commitTracker
             ?? new KafkaPartitionCommitTracker(topic, DefaultMaxTrackedPerPartition, consumer.StoreOffset);
         _settlementBudget = settlementBudget ?? KafkaSettlementDrain.Budget;
+        _isCallerProcessing = isCallerProcessing;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _adapterShutdownToken = adapterShutdownToken;
     }
@@ -214,12 +217,13 @@ internal sealed partial class KafkaConsumer : IAsyncDisposable
             EvictBufferedOffsets();
 
             // Messages already handed to the caller may still be settled (for example by a per-key ordering lane
-            // that finishes after the stop). Keep the offset map and the native consumer alive for them, for a
-            // bounded time and not when the adapter itself is being disposed. Polling has stopped and the buffer
-            // is drained, so nothing new arrives meanwhile.
+            // that finishes after the stop). Keep the offset map and the native consumer alive for them while the
+            // caller still works, and not when the adapter itself is being disposed. Polling has stopped and the
+            // buffer is drained, so nothing new arrives meanwhile.
             await KafkaSettlementDrain.WaitForSettlementsAsync(
                 () => _registry.PendingSettlementCount(_consumerId),
-                _settlementBudget, _timeProvider, _logger, _consumerId, _topic, _adapterShutdownToken)
+                _isCallerProcessing, _settlementBudget, _timeProvider, _logger, _consumerId, _topic,
+                _adapterShutdownToken)
                 .ConfigureAwait(false);
         }
         finally

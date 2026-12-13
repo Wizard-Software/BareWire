@@ -32,4 +32,17 @@ internal static class FakeTimePump
 
         await task;
     }
+
+    /// <summary>
+    /// Advances fake time by <paramref name="total"/> in steps, with a real 1 ms yield after each, so code that
+    /// polls on a timer sees the time pass instead of one jump.
+    /// </summary>
+    internal static async Task AdvanceByAsync(FakeTimeProvider fake, TimeSpan total, TimeSpan step)
+    {
+        for (TimeSpan advanced = TimeSpan.Zero; advanced < total; advanced += step)
+        {
+            fake.Advance(step);
+            await Task.Delay(1, TestContext.Current.CancellationToken);
+        }
+    }
 }

@@ -126,6 +126,7 @@ internal sealed partial class KafkaTransportAdapter
             isRetryOrDlqTopic: isRetryOrDlqTopic,
             commitTracker: commitTracker,
             settlementBudget: SettlementBudget,
+            isCallerProcessing: flowControl.IsCallerProcessing,
             timeProvider: SettlementTimeProvider,
             adapterShutdownToken: _disposeCts.Token);
         kafkaConsumerRef = kafkaConsumer;

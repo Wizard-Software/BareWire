@@ -100,6 +100,71 @@ public sealed class ReceiveEndpointRunnerOrderedShutdownSettleTests
         gate.Invocations.Should().Be(1);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task RunAsync_OrderedHandlerEndsLongAfterStop_AckedOnceAndNotRedelivered(int concurrency)
+    {
+        // Arrange — runner and transport share a fake clock; the consumer ignores its token.
+        var fake = new FakeTimeProvider();
+        var transportLogger = new WaitSignalingLogger();
+        InMemoryTransportAdapter transport = CreateTransport(transportLogger, fake);
+        InMemoryQueue queue = GetQueue(transport);
+        Enqueue(queue, "m-0", "k-0");
+        var gate = new GateState();
+        ReceiveEndpointRunner runner = CreateRunner(
+            transport, gate, NullLogger<ReceiveEndpointRunner>.Instance, concurrency, timeProvider: fake);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+
+        // Act — the handler needs three times the settlement budget after the stop.
+        Task runTask = runner.RunAsync(cts.Token);
+        await gate.Entered.Task.WaitAsync(Guard, TestContext.Current.CancellationToken);
+        await cts.CancelAsync();
+        await transportLogger.WaitStarted.Task.WaitAsync(Guard, TestContext.Current.CancellationToken);
+        await FakeTimePump.AdvanceByAsync(fake, OrderedSettlementBudget * 3, TimeSpan.FromMilliseconds(500));
+        gate.Release.SetResult();
+        await FakeTimePump.AdvanceUntilCompletedAsync(fake, runTask, TimeSpan.FromMilliseconds(10), Guard);
+
+        // Assert
+        queue.Occupancy.Should().Be(0, "the acked message is gone and nothing was requeued");
+        transport.InFlight.Count.Should().Be(0);
+        gate.Invocations.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task RunAsync_BrokerDoesNotAnswerAfterStop_OnlyTheFirstSettlementIsWaitedFor()
+    {
+        // Arrange — four messages of one key, so one lane settles them one after another.
+        InMemoryTransportAdapter transport = CreateTransport();
+        InMemoryQueue queue = GetQueue(transport);
+        for (int i = 0; i < 4; i++)
+        {
+            Enqueue(queue, $"m-{i}", "k-0");
+        }
+
+        var adapter = new HangingSettleAdapter(transport);
+        var gate = new GateState();
+        var fake = new FakeTimeProvider();
+        ReceiveEndpointRunner runner = CreateRunner(
+            adapter, gate, NullLogger<ReceiveEndpointRunner>.Instance, concurrency: 1, timeProvider: fake);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        Task runTask = runner.RunAsync(cts.Token);
+        await gate.Entered.Task.WaitAsync(Guard, TestContext.Current.CancellationToken);
+        await WaitUntilAsync(() => transport.InFlight.Count == 4);
+        await cts.CancelAsync();
+        fake.Advance(OrderedSettlementBudget * 2); // past a budget that would be counted from the stop
+
+        // Act
+        gate.Release.SetResult();
+        await adapter.SettleEntered.Task.WaitAsync(Guard, TestContext.Current.CancellationToken);
+        fake.Advance(OrderedSettlementBudget);
+        await runTask.WaitAsync(Guard, TestContext.Current.CancellationToken); // no further time passes
+
+        // Assert
+        adapter.WaitedSettlements.Should().Be(1, "a broker that did not answer once would hold every settlement");
+        gate.Invocations.Should().Be(4);
+    }
+
     [Fact]
     public async Task RunAsync_OrderedLaneSettleHangsAfterStop_SettleTokenCancelledAfterBudget()
     {
@@ -315,13 +380,23 @@ public sealed class ReceiveEndpointRunnerOrderedShutdownSettleTests
             consumerType: typeof(ThrowingRawConsumer),
             deadLetterExchange: "dlx");
 
-    private static InMemoryTransportAdapter CreateTransport(ILogger<InMemoryTransportAdapter>? logger = null)
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(Guard);
+        while (!condition())
+        {
+            await Task.Delay(1, timeout.Token);
+        }
+    }
+
+    private static InMemoryTransportAdapter CreateTransport(
+        ILogger<InMemoryTransportAdapter>? logger = null, TimeProvider? timeProvider = null)
     {
         var configurator = new InMemoryConfigurator();
         configurator.QueueCapacity(8);
         configurator.ConfigureTopology(t => t.DeclareQueue(QueueName));
         InMemoryTransportOptions options = configurator.Build();
-        return new InMemoryTransportAdapter(options, new InMemoryBroker(options), logger);
+        return new InMemoryTransportAdapter(options, new InMemoryBroker(options), logger, timeProvider: timeProvider);
     }
 
     private static InMemoryQueue GetQueue(InMemoryTransportAdapter transport)
@@ -473,12 +548,21 @@ public sealed class ReceiveEndpointRunnerOrderedShutdownSettleTests
 
         internal bool CancelledWhileWaiting => Volatile.Read(ref _cancelledWhileWaiting) == 1;
 
+        private int _waitedSettlements;
+
+        /// <summary>Gets how many settlements started with a live token, so the caller waited for them.</summary>
+        internal int WaitedSettlements => Volatile.Read(ref _waitedSettlements);
+
         public override async Task SettleAsync(
             SettlementAction action, InboundMessage message, CancellationToken cancellationToken = default)
         {
             if (cancellationToken.IsCancellationRequested)
             {
                 Volatile.Write(ref _tokenCancelledAtEntry, 1);
+            }
+            else
+            {
+                Interlocked.Increment(ref _waitedSettlements);
             }
 
             SettleEntered.TrySetResult();

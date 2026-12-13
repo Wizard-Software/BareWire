@@ -69,4 +69,11 @@ public sealed class FlowControlOptions
     /// <c>Drop*</c> mode would discard a received message without returning it to the broker.
     /// </remarks>
     public BoundedChannelFullMode FullMode { get; set; } = BoundedChannelFullMode.Wait;
+
+    /// <summary>
+    /// Tells a stopping consumer whether the caller still works on messages it was given. While it returns
+    /// <see langword="true"/>, the consumer keeps its settlement path open for them. <see langword="null"/>, as in a
+    /// direct call of <c>ITransportAdapter.ConsumeAsync</c>, limits that wait to a fixed time.
+    /// </summary>
+    internal Func<bool>? IsCallerProcessing { get; set; }
 }

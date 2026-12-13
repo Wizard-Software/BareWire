@@ -127,6 +127,7 @@ internal sealed partial class AzureServiceBusTransportAdapter
             endpointName: endpointName,
             logger: _logger,
             settlementBudget: SettlementBudget,
+            isCallerProcessing: flowControl.IsCallerProcessing,
             timeProvider: SettlementTimeProvider,
             adapterShutdownToken: _disposeCts.Token);
 

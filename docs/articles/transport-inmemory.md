@@ -455,7 +455,8 @@ Stopping the bus drains the in-memory queues before consumers are cancelled:
    first. Queues without an active consumer, such as dead-letter queues, do not hold the drain open.
 2. **Cancel consumers.** The stop then waits for running handlers until the token passed to `StopAsync`
    is cancelled; the host cancels it after `HostOptions.ShutdownTimeout`. Without a cancellable token the
-   limit is another `DrainTimeout`. Then the bus closes: a publish a handler is still blocked in fails, and
+   limit is another `DrainTimeout`. A handler that ends within this time still settles its message, however
+   long after the cancellation it ends. Then the bus closes: a publish a handler is still blocked in fails, and
    the message of that handler is requeued, not dead-lettered. A handler that still runs 5 seconds after the
    bus has closed is left behind, so a stop always ends. Pass `context.CancellationToken` to every publish and other
    long call made in a handler, so that it ends at once instead of using up this time.

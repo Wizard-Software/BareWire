@@ -420,6 +420,10 @@ internal sealed partial class ReceiveEndpointRunner
         CreditManager creditManager = _flowController.GetOrCreateManager(
             _binding.EndpointName, flowControl);
 
+        // A message keeps its credit until it is settled. An ordered lane can need longer than a transport would wait
+        // for a settlement after the stop, so the transport is told that the lane still works.
+        flowControl.IsCallerProcessing = () => creditManager.InflightCount > 0;
+
         LogEndpointStarting(
             _binding.EndpointName,
             _binding.Consumers.Count + _binding.RawConsumers.Count + _sagaDispatchers.Length);
@@ -441,11 +445,10 @@ internal sealed partial class ReceiveEndpointRunner
         // the stage and disposed with the method scope, i.e. after orderedStage.CompleteAsync() has joined
         // every lane worker, so no lane can observe a disposed source.
         using var settlementBudget = new SettlementBudget(_timeProvider, cancellationToken);
-        CancellationToken settlementToken = settlementBudget.Token;
 
         OrderedDispatchStage? orderedStage = orderingEnabled
             ? new OrderedDispatchStage(
-                this, creditManager, ResolveLaneCount(), _binding.Ordering!, cancellationToken, settlementToken)
+                this, creditManager, ResolveLaneCount(), _binding.Ordering!, settlementBudget, cancellationToken)
             : null;
 
         // Monotonic arrival sequence — assigned in this single reader, in channel-read order, BEFORE any
@@ -620,17 +623,18 @@ internal sealed partial class ReceiveEndpointRunner
                         LogMessageLostNoDlx(_binding.EndpointName, message.MessageId);
                     }
 
+                    using SettlementBudget.Lease settlement = settlementBudget.Start();
                     try
                     {
-                        // A settlement racing the stop must still reach the broker, so Ack/Nack/Reject use the
-                        // settlement budget token (cancelled SettlementBudget.Budget after the runner token),
-                        // never the already cancelled runner token. A requeue is never cancelled.
+                        // A settlement after the stop must still reach the broker, so Ack/Nack/Reject use the token of
+                        // the settlement budget, never the already cancelled runner token. A requeue is never
+                        // cancelled.
                         CancellationToken settleCt = outcome.Action == SettlementAction.Requeue
                             ? CancellationToken.None
-                            : settlementToken;
+                            : settlement.Token;
                         await _adapter.SettleAsync(outcome.Action, message, settleCt).ConfigureAwait(false);
                     }
-                    catch (OperationCanceledException ex) when (settlementToken.IsCancellationRequested)
+                    catch (OperationCanceledException ex) when (settlement.Token.IsCancellationRequested)
                     {
                         // The budget elapsed while the broker call was pending: the broker redelivers the message.
                         string discardedType = ex.GetType().Name;
@@ -1849,24 +1853,22 @@ internal sealed partial class ReceiveEndpointRunner
         private readonly MappingEpochTracker _epochTracker;
 
         // A lane settles after the runner was told to stop, so the settlement must not use the runner's
-        // (already cancelled) token. This is the budget token owned by RunAsync (SettlementBudget): cancelled
-        // SettlementBudget.Budget after the runner's token, which keeps bus shutdown bounded on transports
-        // without an adapter-side wait for settlements.
-        private readonly CancellationToken _settlementToken;
+        // (already cancelled) token. Owned by RunAsync.
+        private readonly SettlementBudget _settlementBudget;
 
         internal OrderedDispatchStage(
             ReceiveEndpointRunner runner,
             CreditManager creditManager,
             int laneCount,
             IConsumerOrderingConfiguration ordering,
-            CancellationToken cancellationToken,
-            CancellationToken settlementToken)
+            SettlementBudget settlementBudget,
+            CancellationToken cancellationToken)
         {
             _runner = runner;
             _creditManager = creditManager;
             _cancellationToken = cancellationToken;
             _ordering = ordering;
-            _settlementToken = settlementToken;
+            _settlementBudget = settlementBudget;
 
             int laneDepth = OrderedDispatchLaneDepth.Resolve(
                 laneCount,
@@ -1942,8 +1944,8 @@ internal sealed partial class ReceiveEndpointRunner
             => _lanes[laneIndex].Channel.Writer
                 .WriteAsync(new WorkItem(message, arrivalSequence, bodyLength), _cancellationToken);
 
-        /// <summary>Token used by lanes for settlement calls; cancelled a fixed budget after the runner stops.</summary>
-        internal CancellationToken SettlementToken => _settlementToken;
+        /// <summary>Limits the settlement calls of the lanes once the runner is stopping.</summary>
+        internal SettlementBudget SettlementBudget => _settlementBudget;
 
         /// <summary>Completes all lane channels and awaits in-flight lane drain.</summary>
         internal async Task CompleteAsync()
@@ -2059,9 +2061,13 @@ internal sealed partial class ReceiveEndpointRunner
                             // in-flight message is intentionally held: releasing credit prematurely would
                             // allow the reader to fetch the next message and enqueue it, at which point the
                             // lane would advance to it — violating the C3 head-of-line ordering guarantee.
-                            bool advance = await _poisonContract.HandleOutcomeAsync(
-                                    outcome.Action, item.Message, runner._adapter, ct, _stage.SettlementToken)
-                                .ConfigureAwait(false);
+                            bool advance;
+                            using (SettlementBudget.Lease settlement = _stage.SettlementBudget.Start())
+                            {
+                                advance = await _poisonContract.HandleOutcomeAsync(
+                                        outcome.Action, item.Message, runner._adapter, ct, settlement.Token)
+                                    .ConfigureAwait(false);
+                            }
 
                             // C3 loop: park failed — retry on the same head until confirmed or cancelled.
                             // A small delay prevents hot-spin when the park endpoint is persistently down
@@ -2069,8 +2075,9 @@ internal sealed partial class ReceiveEndpointRunner
                             while (!advance && !ct.IsCancellationRequested)
                             {
                                 await Task.Delay(PoisonContract.C3RetryDelay, ct).ConfigureAwait(false);
+                                using SettlementBudget.Lease settlement = _stage.SettlementBudget.Start();
                                 advance = await _poisonContract.HandleOutcomeAsync(
-                                        outcome.Action, item.Message, runner._adapter, ct, _stage.SettlementToken)
+                                        outcome.Action, item.Message, runner._adapter, ct, settlement.Token)
                                     .ConfigureAwait(false);
                             }
                         }
@@ -2118,7 +2125,6 @@ internal sealed partial class ReceiveEndpointRunner
                 ReceiveEndpointRunner runner = _stage._runner;
                 CreditManager creditManager = _stage._creditManager;
                 CancellationToken ct = _stage._cancellationToken;
-                CancellationToken settlementToken = _stage.SettlementToken;
                 string endpointName = runner._binding.EndpointName;
                 int drained = 0;
 
@@ -2139,12 +2145,13 @@ internal sealed partial class ReceiveEndpointRunner
                             }
                         }
 
+                        using SettlementBudget.Lease settlement = _stage.SettlementBudget.Start();
                         try
                         {
-                            await runner._adapter.SettleAsync(SettlementAction.Requeue, item.Message, settlementToken)
+                            await runner._adapter.SettleAsync(SettlementAction.Requeue, item.Message, settlement.Token)
                                 .ConfigureAwait(false);
                         }
-                        catch (OperationCanceledException ex) when (settlementToken.IsCancellationRequested)
+                        catch (OperationCanceledException ex) when (settlement.Token.IsCancellationRequested)
                         {
                             // The budget elapsed while the broker call was pending: the broker redelivers it.
                             string discardedType = ex.GetType().Name;
@@ -2192,31 +2199,62 @@ internal sealed partial class ReceiveEndpointRunner
     }
 
     /// <summary>
-    /// Settlement token for one <c>RunAsync</c> pass: cancelled <see cref="Budget"/> after the runner token, so
-    /// settlements that race the stop still reach the broker while bus shutdown stays bounded.
+    /// Limits how long the broker may take for a settlement once the runner is stopping, so bus shutdown stays bounded:
+    /// <see cref="Budget"/> from the stop, or from the start of the settlement when its handler ends after the stop.
+    /// Once a settlement has run out of time, the later ones are cancelled at once.
     /// </summary>
     private sealed class SettlementBudget : IDisposable
     {
         internal static readonly TimeSpan Budget = TimeSpan.FromSeconds(5);
 
+        private readonly TimeProvider _timeProvider;
+        private readonly CancellationToken _runnerToken;
+
+        // Shared by the settlements that start before the stop, which is the hot path: no allocation there.
         private readonly CancellationTokenSource _cts;
         private readonly CancellationTokenRegistration _arm;
+        private int _exhausted;
 
         internal SettlementBudget(TimeProvider timeProvider, CancellationToken runnerToken)
         {
+            _timeProvider = timeProvider;
+            _runnerToken = runnerToken;
             _cts = new CancellationTokenSource(Timeout.InfiniteTimeSpan, timeProvider);
             _arm = runnerToken.UnsafeRegister(
                 static state => ((CancellationTokenSource)state!).CancelAfter(Budget),
                 _cts);
         }
 
-        internal CancellationToken Token => _cts.Token;
+        internal Lease Start()
+        {
+            if (!_runnerToken.IsCancellationRequested)
+                return new Lease(this, own: null, _cts.Token);
+
+            if (Volatile.Read(ref _exhausted) != 0)
+                return new Lease(this, own: null, new CancellationToken(canceled: true));
+
+            CancellationTokenSource own = new(Budget, _timeProvider);
+            return new Lease(this, own, own.Token);
+        }
 
         public void Dispose()
         {
             // The registration goes first so the budget callback can no longer touch a disposed source.
             _arm.Dispose();
             _cts.Dispose();
+        }
+
+        internal readonly struct Lease(SettlementBudget budget, CancellationTokenSource? own, CancellationToken token)
+            : IDisposable
+        {
+            internal CancellationToken Token => token;
+
+            public void Dispose()
+            {
+                if (token.IsCancellationRequested)
+                    Volatile.Write(ref budget._exhausted, 1);
+                own?.Dispose();
+            }
         }
     }
 

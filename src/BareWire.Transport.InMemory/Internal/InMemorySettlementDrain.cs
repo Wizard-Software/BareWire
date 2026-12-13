@@ -8,7 +8,10 @@ namespace BareWire.Transport.InMemory.Internal;
 /// </summary>
 internal static class InMemorySettlementDrain
 {
-    /// <summary>How long a stopping runner keeps its deliveries claimable for a consumer that is still working.</summary>
+    /// <summary>
+    /// How long a stopping runner keeps its deliveries claimable for a caller that does not report whether it is still
+    /// working.
+    /// </summary>
     internal static readonly TimeSpan Budget = TimeSpan.FromSeconds(5);
 
     /// <summary>The interval at which the unsettled count is re-checked. Shutdown path only.</summary>
@@ -16,7 +19,8 @@ internal static class InMemorySettlementDrain
 
     /// <summary>
     /// Waits until <paramref name="pendingCount"/> reports no unsettled delivery, the <paramref name="budget"/>
-    /// is spent, or <paramref name="abortToken"/> is cancelled.
+    /// is spent, or <paramref name="abortToken"/> is cancelled. A spent budget does not end the wait while
+    /// <paramref name="isCallerProcessing"/> reports that the caller still works on a delivery.
     /// </summary>
     /// <returns>
     /// <see langword="true"/> when every delivery was settled; <see langword="false"/> when the budget ran
@@ -24,6 +28,7 @@ internal static class InMemorySettlementDrain
     /// </returns>
     internal static async Task<bool> WaitForSettlementsAsync(
         Func<int> pendingCount,
+        Func<bool>? isCallerProcessing,
         TimeSpan budget,
         TimeProvider timeProvider,
         InMemoryConsumeDiagnostics diagnostics,
@@ -66,7 +71,7 @@ internal static class InMemorySettlementDrain
                     return true;
                 }
 
-                if (timeProvider.GetElapsedTime(start) >= budget)
+                if (timeProvider.GetElapsedTime(start) >= budget && isCallerProcessing?.Invoke() != true)
                 {
                     diagnostics.SettlementBudgetElapsed(queueName, pending);
                     return false;
