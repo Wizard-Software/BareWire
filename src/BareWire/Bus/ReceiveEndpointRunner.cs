@@ -36,7 +36,11 @@ internal sealed partial class ReceiveEndpointRunner
     private readonly ISendEndpointProvider _sendEndpointProvider;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly FlowController _flowController;
-    private readonly IBareWireInstrumentation _instrumentation;
+    private readonly GuardedInstrumentation _instrumentation;
+
+    // True once the stop has closed the bus under a running handler. Its publishes then fail through no fault of the
+    // message.
+    private readonly Func<bool> _isBusClosed;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
     private readonly ConsumerInvokerFactory.InvokerDelegate[] _invokers;
@@ -186,8 +190,10 @@ internal sealed partial class ReceiveEndpointRunner
         IMessageDeserializer? massTransitEnvelopeDeserializer = null,
         TimeProvider? timeProvider = null,
         DelayedRedeliveryPolicy? delayedRedeliveryPolicy = null,
-        IReadOnlyList<IMessageMiddleware>? configuredMiddleware = null)
+        IReadOnlyList<IMessageMiddleware>? configuredMiddleware = null,
+        Func<bool>? isBusClosed = null)
     {
+        _isBusClosed = isBusClosed ?? (static () => false);
         _configuredMiddleware = configuredMiddleware is { Count: > 0 } ? [.. configuredMiddleware] : [];
         _timeProvider = timeProvider ?? TimeProvider.System;
         _binding = binding;
@@ -198,8 +204,11 @@ internal sealed partial class ReceiveEndpointRunner
         _sendEndpointProvider = sendEndpointProvider;
         _scopeFactory = scopeFactory;
         _flowController = flowController;
-        _instrumentation = instrumentation;
-        _logger = logger;
+
+        // Both call code the runner does not control; an exception of theirs must not change the settlement of a
+        // message or end the consume loop.
+        _logger = new NonThrowingLogger(logger);
+        _instrumentation = new GuardedInstrumentation(instrumentation, _logger);
 
         // Build typed invokers once at startup — no reflection in the hot path.
         _invokers = binding.Consumers
@@ -269,9 +278,8 @@ internal sealed partial class ReceiveEndpointRunner
         // Build retry/DLQ middleware chain (task 8.12).
         List<IMessageMiddleware> middlewares = [];
 
-        ILogger<RetryMiddleware> retryLogger = loggerFactory is not null
-            ? loggerFactory.CreateLogger<RetryMiddleware>()
-            : Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance.CreateLogger<RetryMiddleware>();
+        loggerFactory ??= Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance;
+        NonThrowingLogger<RetryMiddleware> retryLogger = new(loggerFactory.CreateLogger<RetryMiddleware>());
 
         // Per-consumer retry: a consumer's own policy (ConfigureRetry) REPLACES the endpoint-level
         // RetryCount/RetryInterval for that consumer. A null entry means "no consumer policy" and the
@@ -279,7 +287,7 @@ internal sealed partial class ReceiveEndpointRunner
         // endpoint retry. Built once at startup; one prebuilt terminator per consumer (no per-message closure).
         _consumerRetry = binding.Consumers
             .Select(c => RetryPolicyMaterializer.Materialize(c.ConfigureRetry) is { } policy
-                ? new RetryMiddleware(policy, retryLogger, instrumentation, c.MessageType.Name)
+                ? new RetryMiddleware(policy, retryLogger, _instrumentation, c.MessageType.Name)
                 : null)
             .ToArray();
         _hasAnyConsumerRetry = Array.Exists(_consumerRetry, static r => r is not null);
@@ -305,7 +313,7 @@ internal sealed partial class ReceiveEndpointRunner
             string retryMessageTypeTag = _consumerMessageTypeNames.Length == 1
                 ? _consumerMessageTypeNames[0]
                 : "unknown";
-            middlewares.Add(new RetryMiddleware(retryPolicy, retryLogger, instrumentation, retryMessageTypeTag));
+            middlewares.Add(new RetryMiddleware(retryPolicy, retryLogger, _instrumentation, retryMessageTypeTag));
         }
 
         if (delayedRedeliveryPolicy is { LevelCount: > 0 })
@@ -313,19 +321,17 @@ internal sealed partial class ReceiveEndpointRunner
             // Delayed redelivery endpoint: the stage owns the dead-letter log and callback after the pipeline has
             // failed, so DeadLetterMiddleware is not part of the chain at all (one DLQ log per message, written by
             // the stage). A redelivered copy that runs a single attempt skips the endpoint retry as well.
-            _delayedRedeliveryStage = CreateDelayedRedeliveryStage(delayedRedeliveryPolicy);
+            _delayedRedeliveryStage = CreateDelayedRedeliveryStage(delayedRedeliveryPolicy, instrumentation);
             _singleAttemptChain = new MiddlewareChain([]);
             _staticChain = new MiddlewareChain(middlewares);
         }
         else
         {
             // DeadLetterMiddleware logs the error; re-throws so ReceiveEndpointRunner NACKs.
-            ILogger<DeadLetterMiddleware> dlqLogger = loggerFactory is not null
-                ? loggerFactory.CreateLogger<DeadLetterMiddleware>()
-                : Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance.CreateLogger<DeadLetterMiddleware>();
             middlewares.Add(new DeadLetterMiddleware(
                 onDeadLetter: static (_, _) => Task.CompletedTask,
-                dlqLogger));
+                new NonThrowingLogger<DeadLetterMiddleware>(loggerFactory.CreateLogger<DeadLetterMiddleware>()),
+                _isBusClosed));
 
             _staticChain = new MiddlewareChain(middlewares);
         }
@@ -358,7 +364,8 @@ internal sealed partial class ReceiveEndpointRunner
     /// The <see cref="IDelayedRedeliveryTransport.MaxDelay"/> property is read only after the interface and the
     /// capability flag are confirmed, because an adapter that does not support the feature may throw from it.
     /// </remarks>
-    private DelayedRedeliveryStage CreateDelayedRedeliveryStage(DelayedRedeliveryPolicy policy)
+    private DelayedRedeliveryStage CreateDelayedRedeliveryStage(
+        DelayedRedeliveryPolicy policy, IBareWireInstrumentation instrumentation)
     {
         if (_adapter is not IDelayedRedeliveryTransport transport)
         {
@@ -400,7 +407,7 @@ internal sealed partial class ReceiveEndpointRunner
             onDeadLetter: static (_, _) => Task.CompletedTask,
             _logger,
             _timeProvider,
-            _instrumentation);
+            instrumentation); // unguarded: the stage catches and logs each failure with the ids of its message
     }
 
     internal async Task RunAsync(CancellationToken cancellationToken)
@@ -412,6 +419,10 @@ internal sealed partial class ReceiveEndpointRunner
 
         CreditManager creditManager = _flowController.GetOrCreateManager(
             _binding.EndpointName, flowControl);
+
+        // A message keeps its credit until it is settled. An ordered lane can need longer than a transport would wait
+        // for a settlement after the stop, so the transport is told that the lane still works.
+        flowControl.IsCallerProcessing = () => creditManager.InflightCount > 0;
 
         LogEndpointStarting(
             _binding.EndpointName,
@@ -434,11 +445,10 @@ internal sealed partial class ReceiveEndpointRunner
         // the stage and disposed with the method scope, i.e. after orderedStage.CompleteAsync() has joined
         // every lane worker, so no lane can observe a disposed source.
         using var settlementBudget = new SettlementBudget(_timeProvider, cancellationToken);
-        CancellationToken settlementToken = settlementBudget.Token;
 
         OrderedDispatchStage? orderedStage = orderingEnabled
             ? new OrderedDispatchStage(
-                this, creditManager, ResolveLaneCount(), _binding.Ordering!, cancellationToken, settlementToken)
+                this, creditManager, ResolveLaneCount(), _binding.Ordering!, settlementBudget, cancellationToken)
             : null;
 
         // Monotonic arrival sequence — assigned in this single reader, in channel-read order, BEFORE any
@@ -613,17 +623,18 @@ internal sealed partial class ReceiveEndpointRunner
                         LogMessageLostNoDlx(_binding.EndpointName, message.MessageId);
                     }
 
+                    using SettlementBudget.Lease settlement = settlementBudget.Start();
                     try
                     {
-                        // A settlement racing the stop must still reach the broker, so Ack/Nack/Reject use the
-                        // settlement budget token (cancelled SettlementBudget.Budget after the runner token),
-                        // never the already cancelled runner token. A requeue is never cancelled.
+                        // A settlement after the stop must still reach the broker, so Ack/Nack/Reject use the token of
+                        // the settlement budget, never the already cancelled runner token. A requeue is never
+                        // cancelled.
                         CancellationToken settleCt = outcome.Action == SettlementAction.Requeue
                             ? CancellationToken.None
-                            : settlementToken;
+                            : settlement.Token;
                         await _adapter.SettleAsync(outcome.Action, message, settleCt).ConfigureAwait(false);
                     }
-                    catch (OperationCanceledException ex) when (settlementToken.IsCancellationRequested)
+                    catch (OperationCanceledException ex) when (settlement.Token.IsCancellationRequested)
                     {
                         // The budget elapsed while the broker call was pending: the broker redelivers the message.
                         string discardedType = ex.GetType().Name;
@@ -947,6 +958,12 @@ internal sealed partial class ReceiveEndpointRunner
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            action = SettlementAction.Requeue;
+        }
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested && _isBusClosed())
+        {
+            // Not Nack: that would dead-letter the message, or lose it without a dead-letter exchange.
+            LogConsumerInterruptedByStop(_binding.EndpointName, message.MessageId, ex.GetType().Name);
             action = SettlementAction.Requeue;
         }
         catch (Exception ex)
@@ -1836,24 +1853,22 @@ internal sealed partial class ReceiveEndpointRunner
         private readonly MappingEpochTracker _epochTracker;
 
         // A lane settles after the runner was told to stop, so the settlement must not use the runner's
-        // (already cancelled) token. This is the budget token owned by RunAsync (SettlementBudget): cancelled
-        // SettlementBudget.Budget after the runner's token, which keeps bus shutdown bounded on transports
-        // without an adapter-side wait for settlements.
-        private readonly CancellationToken _settlementToken;
+        // (already cancelled) token. Owned by RunAsync.
+        private readonly SettlementBudget _settlementBudget;
 
         internal OrderedDispatchStage(
             ReceiveEndpointRunner runner,
             CreditManager creditManager,
             int laneCount,
             IConsumerOrderingConfiguration ordering,
-            CancellationToken cancellationToken,
-            CancellationToken settlementToken)
+            SettlementBudget settlementBudget,
+            CancellationToken cancellationToken)
         {
             _runner = runner;
             _creditManager = creditManager;
             _cancellationToken = cancellationToken;
             _ordering = ordering;
-            _settlementToken = settlementToken;
+            _settlementBudget = settlementBudget;
 
             int laneDepth = OrderedDispatchLaneDepth.Resolve(
                 laneCount,
@@ -1929,8 +1944,8 @@ internal sealed partial class ReceiveEndpointRunner
             => _lanes[laneIndex].Channel.Writer
                 .WriteAsync(new WorkItem(message, arrivalSequence, bodyLength), _cancellationToken);
 
-        /// <summary>Token used by lanes for settlement calls; cancelled a fixed budget after the runner stops.</summary>
-        internal CancellationToken SettlementToken => _settlementToken;
+        /// <summary>Limits the settlement calls of the lanes once the runner is stopping.</summary>
+        internal SettlementBudget SettlementBudget => _settlementBudget;
 
         /// <summary>Completes all lane channels and awaits in-flight lane drain.</summary>
         internal async Task CompleteAsync()
@@ -2046,9 +2061,13 @@ internal sealed partial class ReceiveEndpointRunner
                             // in-flight message is intentionally held: releasing credit prematurely would
                             // allow the reader to fetch the next message and enqueue it, at which point the
                             // lane would advance to it — violating the C3 head-of-line ordering guarantee.
-                            bool advance = await _poisonContract.HandleOutcomeAsync(
-                                    outcome.Action, item.Message, runner._adapter, ct, _stage.SettlementToken)
-                                .ConfigureAwait(false);
+                            bool advance;
+                            using (SettlementBudget.Lease settlement = _stage.SettlementBudget.Start())
+                            {
+                                advance = await _poisonContract.HandleOutcomeAsync(
+                                        outcome.Action, item.Message, runner._adapter, ct, settlement.Token)
+                                    .ConfigureAwait(false);
+                            }
 
                             // C3 loop: park failed — retry on the same head until confirmed or cancelled.
                             // A small delay prevents hot-spin when the park endpoint is persistently down
@@ -2056,8 +2075,9 @@ internal sealed partial class ReceiveEndpointRunner
                             while (!advance && !ct.IsCancellationRequested)
                             {
                                 await Task.Delay(PoisonContract.C3RetryDelay, ct).ConfigureAwait(false);
+                                using SettlementBudget.Lease settlement = _stage.SettlementBudget.Start();
                                 advance = await _poisonContract.HandleOutcomeAsync(
-                                        outcome.Action, item.Message, runner._adapter, ct, _stage.SettlementToken)
+                                        outcome.Action, item.Message, runner._adapter, ct, settlement.Token)
                                     .ConfigureAwait(false);
                             }
                         }
@@ -2105,7 +2125,6 @@ internal sealed partial class ReceiveEndpointRunner
                 ReceiveEndpointRunner runner = _stage._runner;
                 CreditManager creditManager = _stage._creditManager;
                 CancellationToken ct = _stage._cancellationToken;
-                CancellationToken settlementToken = _stage.SettlementToken;
                 string endpointName = runner._binding.EndpointName;
                 int drained = 0;
 
@@ -2126,12 +2145,13 @@ internal sealed partial class ReceiveEndpointRunner
                             }
                         }
 
+                        using SettlementBudget.Lease settlement = _stage.SettlementBudget.Start();
                         try
                         {
-                            await runner._adapter.SettleAsync(SettlementAction.Requeue, item.Message, settlementToken)
+                            await runner._adapter.SettleAsync(SettlementAction.Requeue, item.Message, settlement.Token)
                                 .ConfigureAwait(false);
                         }
-                        catch (OperationCanceledException ex) when (settlementToken.IsCancellationRequested)
+                        catch (OperationCanceledException ex) when (settlement.Token.IsCancellationRequested)
                         {
                             // The budget elapsed while the broker call was pending: the broker redelivers it.
                             string discardedType = ex.GetType().Name;
@@ -2179,31 +2199,62 @@ internal sealed partial class ReceiveEndpointRunner
     }
 
     /// <summary>
-    /// Settlement token for one <c>RunAsync</c> pass: cancelled <see cref="Budget"/> after the runner token, so
-    /// settlements that race the stop still reach the broker while bus shutdown stays bounded.
+    /// Limits how long the broker may take for a settlement once the runner is stopping, so bus shutdown stays bounded:
+    /// <see cref="Budget"/> from the stop, or from the start of the settlement when its handler ends after the stop.
+    /// Once a settlement has run out of time, the later ones are cancelled at once.
     /// </summary>
     private sealed class SettlementBudget : IDisposable
     {
         internal static readonly TimeSpan Budget = TimeSpan.FromSeconds(5);
 
+        private readonly TimeProvider _timeProvider;
+        private readonly CancellationToken _runnerToken;
+
+        // Shared by the settlements that start before the stop, which is the hot path: no allocation there.
         private readonly CancellationTokenSource _cts;
         private readonly CancellationTokenRegistration _arm;
+        private int _exhausted;
 
         internal SettlementBudget(TimeProvider timeProvider, CancellationToken runnerToken)
         {
+            _timeProvider = timeProvider;
+            _runnerToken = runnerToken;
             _cts = new CancellationTokenSource(Timeout.InfiniteTimeSpan, timeProvider);
             _arm = runnerToken.UnsafeRegister(
                 static state => ((CancellationTokenSource)state!).CancelAfter(Budget),
                 _cts);
         }
 
-        internal CancellationToken Token => _cts.Token;
+        internal Lease Start()
+        {
+            if (!_runnerToken.IsCancellationRequested)
+                return new Lease(this, own: null, _cts.Token);
+
+            if (Volatile.Read(ref _exhausted) != 0)
+                return new Lease(this, own: null, new CancellationToken(canceled: true));
+
+            CancellationTokenSource own = new(Budget, _timeProvider);
+            return new Lease(this, own, own.Token);
+        }
 
         public void Dispose()
         {
             // The registration goes first so the budget callback can no longer touch a disposed source.
             _arm.Dispose();
             _cts.Dispose();
+        }
+
+        internal readonly struct Lease(SettlementBudget budget, CancellationTokenSource? own, CancellationToken token)
+            : IDisposable
+        {
+            internal CancellationToken Token => token;
+
+            public void Dispose()
+            {
+                if (token.IsCancellationRequested)
+                    Volatile.Write(ref budget._exhausted, 1);
+                own?.Dispose();
+            }
         }
     }
 
@@ -2253,6 +2304,11 @@ internal sealed partial class ReceiveEndpointRunner
     [LoggerMessage(Level = LogLevel.Error,
         Message = "Error processing message {MessageId} on endpoint '{EndpointName}'.")]
     private partial void LogConsumerError(string endpointName, string messageId, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "The stop of the bus interrupted the handler of message {MessageId} on endpoint '{EndpointName}' " +
+                  "({ExceptionType}); the message is given back to the transport.")]
+    private partial void LogConsumerInterruptedByStop(string endpointName, string messageId, string exceptionType);
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Stopping the consume activity of message {MessageId} (correlation {CorrelationId}) on endpoint " +

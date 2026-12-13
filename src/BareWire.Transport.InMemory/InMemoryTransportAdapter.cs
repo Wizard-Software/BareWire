@@ -536,8 +536,8 @@ internal sealed class InMemoryTransportAdapter
 
         _singleActiveGates.TryGetValue(endpointName, out SemaphoreSlim? gate);
         var runner = new InMemoryQueueRunner(
-            queue, InFlight, gate, _diagnostics, BufferPool, _shutdown.Token, SettlementBudget, _timeProvider,
-            RequeueClaimObserver);
+            queue, InFlight, gate, _diagnostics, BufferPool, _shutdown.Token, SettlementBudget,
+            flowControl.IsCallerProcessing, _timeProvider, RequeueClaimObserver);
         return runner.RunAsync(cancellationToken);
     }
 

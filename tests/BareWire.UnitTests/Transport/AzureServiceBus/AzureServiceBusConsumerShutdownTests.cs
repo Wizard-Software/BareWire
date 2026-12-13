@@ -471,6 +471,47 @@ public sealed class AzureServiceBusConsumerShutdownTests
         await adapter.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StopAsync_CallerStillProcessingAfterBudget_ReleasesOnlyWhenTheCallerIsDone(bool settles)
+    {
+        // Arrange
+        var fake = new FakeTimeProvider();
+        var logger = new CapturingLogger();
+        (AzureServiceBusTransportAdapter adapter, ServiceBusReceiver receiver) =
+            NewAdapter(logger, AzureServiceBusSettlementDrain.Budget, fake);
+        ProgramReceive(receiver, [Batch("m", 1)]);
+        bool processing = true;
+        var flowControl = new FlowControlOptions { IsCallerProcessing = () => Volatile.Read(ref processing) };
+        using var cts = new CancellationTokenSource();
+        IAsyncEnumerator<InboundMessage> enumerator = adapter.ConsumeAsync(QueueName, flowControl, cts.Token)
+            .GetAsyncEnumerator(cts.Token);
+        (await enumerator.MoveNextAsync()).Should().BeTrue();
+        InboundMessage message = enumerator.Current;
+
+        // Act — three budgets pass before the caller is done.
+        await cts.CancelAsync();
+        Task endObserved = Observed(enumerator.MoveNextAsync().AsTask());
+        await Task.WhenAny(endObserved, logger.WaitStarted.Task)
+            .WaitAsync(Guard, TestContext.Current.CancellationToken);
+        await FakeTimePump.AdvanceByAsync(
+            fake, AzureServiceBusSettlementDrain.Budget * 3, TimeSpan.FromMilliseconds(500));
+        bool endedEarly = endObserved.IsCompleted;
+        if (settles && !endedEarly)
+            await adapter.SettleAsync(SettlementAction.Ack, message, TestContext.Current.CancellationToken);
+        Volatile.Write(ref processing, false);
+        await FakeTimePump.AdvanceUntilCompletedAsync(fake, endObserved, TimeSpan.FromMilliseconds(10), Guard);
+
+        // Assert
+        endedEarly.Should().BeFalse("the caller was still working on the message");
+        await receiver.Received(settles ? 1 : 0)
+            .CompleteMessageAsync(Arg.Any<ServiceBusReceivedMessage>(), Arg.Any<CancellationToken>());
+
+        await enumerator.DisposeAsync();
+        await adapter.DisposeAsync();
+    }
+
     [Fact]
     public async Task StopAsync_NoInFlight_ReleasesWithoutWaiting()
     {

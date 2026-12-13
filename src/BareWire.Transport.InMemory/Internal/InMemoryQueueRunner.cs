@@ -43,6 +43,7 @@ internal sealed class InMemoryQueueRunner
     private readonly InMemoryConsumeDiagnostics _diagnostics;
     private readonly InMemoryBufferPool _pool;
     private readonly TimeSpan _settlementBudget;
+    private readonly Func<bool>? _isCallerProcessing;
     private readonly TimeProvider _timeProvider;
     private readonly IInMemoryRequeueClaimObserver? _requeueClaimObserver;
     private int _unsettledCount;
@@ -60,6 +61,9 @@ internal sealed class InMemoryQueueRunner
     /// How long a stopping runner waits for deliveries it handed out to be settled; defaults to
     /// <see cref="InMemorySettlementDrain.Budget"/>.
     /// </param>
+    /// <param name="isCallerProcessing">
+    /// Reports whether the caller still works on a delivery; while it does, the runner waits longer than the budget.
+    /// </param>
     /// <param name="timeProvider">The time source of the settlement wait; defaults to <see cref="TimeProvider.System"/>.</param>
     /// <param name="requeueClaimObserver">A test hook notified after a claimed delivery is about to be copied for requeueing; <see langword="null"/> in production.</param>
     internal InMemoryQueueRunner(
@@ -70,6 +74,7 @@ internal sealed class InMemoryQueueRunner
         InMemoryBufferPool pool,
         CancellationToken shutdownToken,
         TimeSpan? settlementBudget = null,
+        Func<bool>? isCallerProcessing = null,
         TimeProvider? timeProvider = null,
         IInMemoryRequeueClaimObserver? requeueClaimObserver = null)
     {
@@ -85,6 +90,7 @@ internal sealed class InMemoryQueueRunner
         _diagnostics = diagnostics;
         _pool = pool;
         _settlementBudget = settlementBudget ?? InMemorySettlementDrain.Budget;
+        _isCallerProcessing = isCallerProcessing;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _requeueClaimObserver = requeueClaimObserver;
     }
@@ -146,15 +152,16 @@ internal sealed class InMemoryQueueRunner
         finally
         {
             // Give a consumer that is still processing a handed-out delivery (for example a per-key lane that
-            // finishes after the stop) a bounded window to settle it before the delivery is requeued: a late
+            // finishes after the stop) the time to settle it before the delivery is requeued: a late
             // settlement of an already-released delivery is a no-op and the requeued copy would be processed
             // twice. Ends at once when nothing is outstanding or the adapter is being disposed. The
-            // single-active gate is held for the wait, so the next standby consumer takes over at most one
-            // settlement budget later, and only when something was in flight.
+            // single-active gate is held for the wait, so the next standby consumer takes over only when the
+            // deliveries in flight are settled or given up.
             try
             {
                 await InMemorySettlementDrain.WaitForSettlementsAsync(
-                    () => UnsettledCount, _settlementBudget, _timeProvider, _diagnostics, Queue.Name, _shutdownToken)
+                    () => UnsettledCount, _isCallerProcessing, _settlementBudget, _timeProvider, _diagnostics,
+                    Queue.Name, _shutdownToken)
                     .ConfigureAwait(false);
             }
             finally

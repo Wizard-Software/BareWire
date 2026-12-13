@@ -105,6 +105,31 @@ public sealed class ConsumeContextRespondMtBranchTests
     }
 
     [Fact]
+    public async Task RespondAsync_WithMtRoutingAndResponseCapableEndpoint_UsesSendRawResponseAsync()
+    {
+        var routing = new RequestEnvelopeContext(
+            ResponseAddress: "rabbitmq://localhost/MT_bus_reply",
+            DestinationAddress: null,
+            FaultAddress: null,
+            RequestId: Guid.NewGuid(),
+            CorrelationId: null,
+            ExpirationTime: null);
+        var writer = new CapturingResponseWriter();
+        ISendEndpoint endpoint = Substitute.For<ISendEndpoint, IResponseSendEndpoint, IContributingSendEndpoint>();
+        ISendEndpointProvider provider = Substitute.For<ISendEndpointProvider>();
+        provider.GetSendEndpoint(Arg.Any<Uri>(), Arg.Any<CancellationToken>()).Returns(Task.FromResult(endpoint));
+        var ctx = CreateContextWithMtRouting(routing, writer, sendEndpointProvider: provider);
+
+        await ctx.RespondAsync(new ResponseMsg("ok"), CancellationToken.None);
+
+        await ((IResponseSendEndpoint)endpoint).Received(1).SendRawResponseAsync(
+            Arg.Any<ReadOnlyMemory<byte>>(), "application/vnd.masstransit+json",
+            Arg.Any<IOutboundHeaderContributor?>(), Arg.Any<CancellationToken>());
+        await ((IContributingSendEndpoint)endpoint).DidNotReceiveWithAnyArgs()
+            .SendRawAsync(default, default!, default, default);
+    }
+
+    [Fact]
     public async Task RespondAsync_WithMtRouting_EchoesRequestId()
     {
         // Arrange

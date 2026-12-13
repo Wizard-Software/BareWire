@@ -451,7 +451,9 @@ public sealed class OrderedDispatchAllocationTests
 
         internal async Task SettledAsync(int count, CancellationToken ct)
         {
-            Volatile.Write(ref _settleTarget, count);
+            // Full fence: pairs with the increment in SettleAsync. With a plain volatile write both sides can read the
+            // old value of the other one, and the signal is lost.
+            Interlocked.Exchange(ref _settleTarget, count);
             if (Volatile.Read(ref _settled) >= count)
             {
                 _allSettled.TrySetResult();

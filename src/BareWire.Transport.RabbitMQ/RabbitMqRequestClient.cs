@@ -39,6 +39,9 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
     private readonly TimeSpan _timeout;
     private readonly string _targetExchange;
     private readonly string _routingKey;
+
+    // Fixed, bounded value for the "endpoint" tag of the publish metrics; never the exchange name.
+    private readonly string _publishMetricsEndpoint;
     private readonly RabbitMqHeaderMapper _headerMapper;
     private readonly IBareWireInstrumentation? _instrumentation;
     private readonly Uri _connectionUri;
@@ -71,6 +74,9 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
     private string? _responseAddress;
     private string? _destinationAddress;
 
+    /// <summary>Gets the <c>endpoint</c> tag recorded with publish metrics (test hook).</summary>
+    internal string PublishMetricsEndpoint => _publishMetricsEndpoint;
+
     internal RabbitMqRequestClient(
         IConnection connection,
         IMessageSerializer serializer,
@@ -85,7 +91,8 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
         int maxPendingRequests = DefaultMaxPendingRequests,
         RabbitMqHeaderMapper? headerMapper = null,
         Meter? meter = null,
-        IBareWireInstrumentation? instrumentation = null)
+        IBareWireInstrumentation? instrumentation = null,
+        string? publishMetricsEndpoint = null)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(serializer);
@@ -102,6 +109,7 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
         _logger = logger;
         _targetExchange = targetExchange;
         _routingKey = routingKey;
+        _publishMetricsEndpoint = publishMetricsEndpoint ?? routingKey;
         _timeout = timeout;
         _connectionUri = connectionUri;
         _vhost = vhost;
@@ -605,6 +613,9 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
                 basicProperties: props,
                 body: new ReadOnlyMemory<byte>(rentedBuffer, 0, length),
                 cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            // Confirmed publish only: a returned (unroutable) publish throws above and is not counted.
+            RecordRequestPublished(_publishMetricsEndpoint, length);
         }
         catch (PublishException ex) when (ex.IsReturn)
         {
@@ -619,10 +630,39 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
         }
         finally
         {
-            activity?.Dispose();
+            StopActivity(activity);
             ArrayPool<byte>.Shared.Return(rentedBuffer);
         }
     }
+
+    // The request is already sent: failing metrics must not fail it while the responder is handling it.
+    private void RecordRequestPublished(string endpoint, int bodyLength)
+    {
+        try
+        {
+            _instrumentation?.RecordPublish(endpoint, typeof(TRequest).Name, bodyLength);
+        }
+        catch (Exception ex)
+        {
+            LogTelemetryFailed(ex.GetType().Name);
+        }
+    }
+
+    private void StopActivity(Activity? activity)
+    {
+        try
+        {
+            activity?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            LogTelemetryFailed(ex.GetType().Name);
+        }
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "Recording telemetry of a request failed with {ExceptionType}; the request is not affected.")]
+    private partial void LogTelemetryFailed(string exceptionType);
 
     [LoggerMessage(Level = LogLevel.Information,
         Message = "RabbitMQ request client response queue ready: '{QueueName}'.")]

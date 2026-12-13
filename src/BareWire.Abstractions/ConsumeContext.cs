@@ -168,7 +168,11 @@ public abstract class ConsumeContext : IPublishEndpoint, ISendEndpointProvider
     /// <typeparam name="T">The response message type. Must be a reference type.</typeparam>
     /// <param name="response">The response message to send.</param>
     /// <param name="cancellationToken">A token to cancel the send operation.</param>
-    /// <returns>A <see cref="Task"/> that completes when the response has been accepted by the transport.</returns>
+    /// <returns>
+    /// A <see cref="Task"/> that completes when the bus has accepted the response for sending. The transport sends it
+    /// later, so a completed task does not confirm delivery, and with a <c>Drop</c> value of
+    /// <see cref="PublishFlowControlOptions.FullMode"/> a full outgoing channel can still discard the response.
+    /// </returns>
     public virtual async Task RespondAsync<T>(T response, CancellationToken cancellationToken = default)
         where T : class
     {
@@ -187,7 +191,12 @@ public abstract class ConsumeContext : IPublishEndpoint, ISendEndpointProvider
 
             ISendEndpoint endpoint = await GetSendEndpoint(new Uri(uriString), cancellationToken)
                 .ConfigureAwait(false);
-            await endpoint.SendAsync(response, cancellationToken).ConfigureAwait(false);
+            // The bus endpoint counts a response under a fixed tag, because the reply queue name
+            // (e.g. amq.gen-*) is unique per request client and would create one metric series per client.
+            if (endpoint is IResponseSendEndpoint responder)
+                await responder.SendResponseAsync(response, cancellationToken).ConfigureAwait(false);
+            else
+                await endpoint.SendAsync(response, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -220,7 +229,17 @@ public abstract class ConsumeContext : IPublishEndpoint, ISendEndpointProvider
 
                 // The response envelope writer doubles as the header contributor (e.g. MT-Activity-Id), so the
                 // MassTransit requester continues the trace. Endpoints that don't support it send the raw payload.
-                if (endpoint is IContributingSendEndpoint contributing)
+                if (endpoint is IResponseSendEndpoint responder)
+                {
+                    // Counted under the fixed response tag (see the ReplyTo branch above).
+                    await responder.SendRawResponseAsync(
+                            payload,
+                            "application/vnd.masstransit+json",
+                            ResponseEnvelopeWriter as IOutboundHeaderContributor,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                else if (endpoint is IContributingSendEndpoint contributing)
                 {
                     await contributing.SendRawAsync(
                             payload,

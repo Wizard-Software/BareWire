@@ -14,7 +14,10 @@ namespace BareWire.Transport.AzureServiceBus.Internal;
 /// </remarks>
 internal static partial class AzureServiceBusSettlementDrain
 {
-    /// <summary>How long a stopping consumer keeps its settlement path alive for a caller that is still working.</summary>
+    /// <summary>
+    /// How long a stopping consumer keeps its settlement path alive for a caller that does not report whether it is
+    /// still working.
+    /// </summary>
     internal static readonly TimeSpan Budget = TimeSpan.FromSeconds(5);
 
     /// <summary>The interval at which the pending count is re-checked. Shutdown path only.</summary>
@@ -26,7 +29,8 @@ internal static partial class AzureServiceBusSettlementDrain
     /// <summary>
     /// Waits until <paramref name="pendingCount"/> reports no in-flight or in-progress settlement, the
     /// <paramref name="budget"/> is spent, or <paramref name="abortToken"/> is cancelled. The pending count is
-    /// re-checked every <paramref name="pollInterval"/>.
+    /// re-checked every <paramref name="pollInterval"/>. A spent budget does not end the wait while
+    /// <paramref name="isCallerProcessing"/> reports that the caller still works on a message.
     /// </summary>
     /// <returns>
     /// <see langword="true"/> when every settlement finished; <see langword="false"/> when the budget ran out
@@ -34,6 +38,7 @@ internal static partial class AzureServiceBusSettlementDrain
     /// </returns>
     internal static async Task<bool> WaitForSettlementsAsync(
         Func<int> pendingCount,
+        Func<bool>? isCallerProcessing,
         TimeSpan budget,
         TimeProvider timeProvider,
         ILogger logger,
@@ -78,7 +83,7 @@ internal static partial class AzureServiceBusSettlementDrain
                     return true;
                 }
 
-                if (timeProvider.GetElapsedTime(start) >= budget)
+                if (timeProvider.GetElapsedTime(start) >= budget && isCallerProcessing?.Invoke() != true)
                 {
                     LogSettlementBudgetElapsed(logger, consumerId, endpointName, pending);
                     return false;

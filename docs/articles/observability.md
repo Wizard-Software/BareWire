@@ -38,14 +38,24 @@ BareWire emits the following metrics via OpenTelemetry:
 
 | Metric | Description |
 |---|---|
-| `barewire.messages.published` | Counter of published messages |
+| `barewire.messages.published` | Counter of messages the bus accepted for sending: `IBus.PublishAsync` and `PublishRawAsync`, `ISendEndpoint.SendAsync` and `SendRawAsync` (including responses sent with `RespondAsync`), and requests sent by the RabbitMQ and in-memory request clients once the transport accepted them |
 | `barewire.messages.consumed` | Counter of consumed messages |
 | `barewire.publish.intercepted` | Counter of outbound messages captured by an outbound message interceptor (for example the transactional outbox buffering a message published from a consumer). Captured messages are not counted in `barewire.messages.published` |
 | `barewire.message.duration` | Histogram of message processing duration |
+| `barewire.message.size` | Histogram of the serialized payload size in bytes of published and consumed messages |
+| `barewire.publish.pending` | Number of messages waiting in the bus outgoing channel: `PublishAsync`, `PublishRawAsync`, `SendAsync`, `SendRawAsync` and responses. Requests of request clients do not pass through this channel and are not counted; each client limits its pending requests itself |
+| `barewire.publish.rejected` | Counter of messages the bus outgoing channel discarded because it was full under `FullMode = DropWrite`, `DropNewest` or `DropOldest`. A discarded message leaves `barewire.publish.pending` at once. A message discarded by `DropWrite` is not counted in `barewire.messages.published`; one evicted by `DropNewest` or `DropOldest` was counted there when it was accepted. Under `DropWrite` the `message_type` tag is the one reported for the publish; under `DropNewest` and `DropOldest` raw publishes and messages sent through `ISendEndpoint` carry `unknown` |
+| `barewire.responses.dropped_as_late` | Counter of late or duplicate responses the RabbitMQ request client dropped because the request had already been answered (competing responders: the first response wins). It has no tags and is created only when an `IMeterFactory` is registered |
 | `barewire.messages.redelivery_scheduled` | Counter of messages scheduled for delayed redelivery |
 | `barewire.messages.redelivery_exhausted` | Counter of messages whose delayed redelivery levels or deferrals were exhausted |
 | `barewire.messages.redelivery_failed` | Counter of failed attempts to schedule a delayed redelivery |
 | `barewire.messages.redelivery_deferred` | Counter of messages deferred to a later delayed redelivery because their inbox claim was still active |
+
+The `endpoint` tag of `barewire.messages.published`, `barewire.message.size`, `barewire.publish.pending` and
+`barewire.publish.rejected` is the routing key of the message (an empty string for `PublishRawAsync`). A request
+client reports the routing key resolved for the request type, also for publish-style requests, and never the exchange
+name. Responses sent with `RespondAsync` are counted in all four under the fixed value `(reply)`: the reply queue name
+is unique per request client (`amq.gen-*`, `bw.reply.*`) and would create one series per client.
 
 ### Delayed redelivery
 

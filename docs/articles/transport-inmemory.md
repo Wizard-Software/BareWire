@@ -449,11 +449,17 @@ Watch `barewire.inbox.duplicates` to see how many redeliveries the inbox absorbe
 Stopping the bus drains the in-memory queues before consumers are cancelled:
 
 1. **Drain.** Consumers keep running and publishing still works, so a consumer can emit follow-up
-   events. The drain ends when every queue **with an active consumer** is empty and the publish loop is
-   idle, or when `DrainTimeout` elapses (10 seconds by default), or when the host cancels the stop —
-   whichever comes first. Queues without an active consumer, such as dead-letter queues, do not hold the
-   drain open.
-2. **Cancel consumers.**
+   events. The drain ends when every queue **with an active consumer** is empty, the publish loop is
+   idle and no publisher is waiting for the `PublishFlowControlOptions.MaxPendingBytes` budget, or when
+   `DrainTimeout` elapses (10 seconds by default), or when the host cancels the stop — whichever comes
+   first. Queues without an active consumer, such as dead-letter queues, do not hold the drain open.
+2. **Cancel consumers.** The stop then waits for running handlers until the token passed to `StopAsync`
+   is cancelled; the host cancels it after `HostOptions.ShutdownTimeout`. Without a cancellable token the
+   limit is another `DrainTimeout`. A handler that ends within this time still settles its message, however
+   long after the cancellation it ends. Then the bus closes: a publish a handler is still blocked in fails, and
+   the message of that handler is requeued, not dead-lettered. A handler that still runs 5 seconds after the
+   bus has closed is left behind, so a stop always ends. Pass `context.CancellationToken` to every publish and other
+   long call made in a handler, so that it ends at once instead of using up this time.
 3. **Drop the rest.** Messages still sitting in a queue are dropped with one `Warning` per queue,
    carrying the number of dropped messages, and counted with `reason=drain_dropped`. Sends made after
    this point are not confirmed with `reason=closed`.

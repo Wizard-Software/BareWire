@@ -76,6 +76,33 @@ public sealed class ReceiveEndpointRunnerSequentialSettleAndLaneDrainTests
             "the settlement must use a token that outlives the stop by the settlement budget");
     }
 
+    [Fact]
+    public async Task RunAsync_SequentialHandlerEndsLongAfterStop_AcksWithUncancelledSettlementToken()
+    {
+        // Arrange — time is fake, so the handler can outlive the settlement budget several times.
+        var adapter = new SettleRecordingAdapter(messageCount: 1);
+        var gate = new GateState();
+        var fake = new FakeTimeProvider();
+        ReceiveEndpointRunner runner = CreateRunner(
+            adapter, gate, NullLogger<ReceiveEndpointRunner>.Instance, concurrency: 1, ordered: false,
+            timeProvider: fake);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+
+        // Act
+        Task runTask = runner.RunAsync(cts.Token);
+        await gate.Entered.Task.WaitAsync(Guard, TestContext.Current.CancellationToken);
+        await cts.CancelAsync();
+        fake.Advance(SettlementBudget * 3);
+        gate.Release.SetResult();
+        await runTask.WaitAsync(Guard, TestContext.Current.CancellationToken);
+
+        // Assert
+        SettleRecord settlement = adapter.Settlements.Should().ContainSingle().Which;
+        settlement.Action.Should().Be(SettlementAction.Ack);
+        settlement.TokenCancelledAtCall.Should().BeFalse(
+            "the work is done, so a refused settlement would only make the broker deliver the message again");
+    }
+
     [Fact] // B38 (1) — RED before the fix: no budget token, so no discarded-settlement entry
     public async Task RunAsync_SequentialSettleOutlivesBudget_LogsDebugAndEndsCleanly()
     {

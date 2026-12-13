@@ -63,6 +63,7 @@ internal sealed partial class AzureServiceBusConsumer : IAsyncDisposable, IAzure
     private ulong _deliveryTagCounter;
     private readonly AzureServiceBusShutdownBudget _shutdownBudget;
     private readonly TimeSpan _settlementBudget;
+    private readonly Func<bool>? _isCallerProcessing;
     private readonly TimeProvider _timeProvider;
     private readonly CancellationToken _adapterShutdownToken;
 
@@ -84,6 +85,7 @@ internal sealed partial class AzureServiceBusConsumer : IAsyncDisposable, IAzure
         ILogger logger,
         TimeSpan? shutdownBudget = null,
         TimeSpan? settlementBudget = null,
+        Func<bool>? isCallerProcessing = null,
         TimeProvider? timeProvider = null,
         CancellationToken adapterShutdownToken = default)
     {
@@ -102,6 +104,7 @@ internal sealed partial class AzureServiceBusConsumer : IAsyncDisposable, IAzure
         _logger = logger;
         _shutdownBudget = new AzureServiceBusShutdownBudget(shutdownBudget ?? ShutdownDrainBudget);
         _settlementBudget = settlementBudget ?? AzureServiceBusSettlementDrain.Budget;
+        _isCallerProcessing = isCallerProcessing;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _adapterShutdownToken = adapterShutdownToken;
     }
@@ -188,14 +191,14 @@ internal sealed partial class AzureServiceBusConsumer : IAsyncDisposable, IAzure
             .ConfigureAwait(false);
 
         // Messages already handed to the caller may still be settled (for example by a per-key lane that finishes
-        // after the stop). Keep the registry entries and the receiver alive for them, for a bounded time and not
-        // when the adapter itself is being disposed. Receiving has stopped and the buffer is drained, so nothing
-        // new arrives meanwhile.
+        // after the stop). Keep the registry entries and the receiver alive for them while the caller still works,
+        // and not when the adapter itself is being disposed. Receiving has stopped and the buffer is drained, so
+        // nothing new arrives meanwhile.
         try
         {
             await AzureServiceBusSettlementDrain.WaitForSettlementsAsync(
                 () => _registry.PendingSettlementCount(_consumerId),
-                _settlementBudget, _timeProvider, _logger, _consumerId, _endpointName,
+                _isCallerProcessing, _settlementBudget, _timeProvider, _logger, _consumerId, _endpointName,
                 AzureServiceBusSettlementDrain.PollInterval, _adapterShutdownToken)
                 .ConfigureAwait(false);
         }

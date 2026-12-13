@@ -211,6 +211,22 @@ public sealed class ConsumeContextRespondAsyncTests
     }
 
     [Fact]
+    public async Task RespondAsync_WithReplyToAndResponseCapableEndpoint_UsesSendResponseAsync()
+    {
+        var headers = new Dictionary<string, string> { ["ReplyTo"] = "amq.gen-reply" };
+        ISendEndpoint endpoint = Substitute.For<ISendEndpoint, IResponseSendEndpoint>();
+        ISendEndpointProvider provider = Substitute.For<ISendEndpointProvider>();
+        provider.GetSendEndpoint(Arg.Any<Uri>(), Arg.Any<CancellationToken>()).Returns(Task.FromResult(endpoint));
+        var ctx = CreateContext(headers, sendEndpointProvider: provider);
+        var response = new ResponseMsg("ok");
+
+        await ctx.RespondAsync(response, CancellationToken.None);
+
+        await ((IResponseSendEndpoint)endpoint).Received(1).SendResponseAsync(response, Arg.Any<CancellationToken>());
+        await endpoint.DidNotReceive().SendAsync(Arg.Any<ResponseMsg>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
     public async Task RespondAsync_WithReplyToHeader_EncodesCorrelationIdInQueueUri()
     {
         // Arrange

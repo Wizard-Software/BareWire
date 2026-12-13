@@ -341,4 +341,32 @@ public sealed class BareWireBusOutboundInterceptorTests
 
         await bus.DisposeAsync();
     }
+
+    [Fact]
+    public async Task SendAsync_WhenIntercepted_RecordsNoPendingOrPublish()
+    {
+        IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
+        var (bus, _) = CreateBus(new CapturingInterceptor(capture: true), instrumentation: instrumentation);
+        ISendEndpoint endpoint = await bus.GetSendEndpoint(new Uri("queue:orders"), TestContext.Current.CancellationToken);
+
+        await endpoint.SendAsync(new TestEvent("1"), TestContext.Current.CancellationToken);
+
+        instrumentation.Received(1).RecordPublishIntercepted("orders", nameof(TestEvent));
+        instrumentation.DidNotReceiveWithAnyArgs().RecordPublish(default!, default!, default);
+        instrumentation.DidNotReceiveWithAnyArgs().RecordPublishPending(default!, default);
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task SendAsync_WhenInterceptorNotCapturing_DoesNotCallTryIntercept()
+    {
+        CapturingInterceptor interceptor = new(capture: true, isCapturing: false);
+        var (bus, _) = CreateBus(interceptor);
+        ISendEndpoint endpoint = await bus.GetSendEndpoint(new Uri("queue:orders"), TestContext.Current.CancellationToken);
+
+        await endpoint.SendAsync(new TestEvent("1"), TestContext.Current.CancellationToken);
+
+        interceptor.Seen.Should().BeEmpty("a non-capturing interceptor is never offered the message");
+        await bus.DisposeAsync();
+    }
 }

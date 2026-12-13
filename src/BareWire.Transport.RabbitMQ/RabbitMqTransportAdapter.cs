@@ -1169,6 +1169,10 @@ internal sealed partial class RabbitMqTransportAdapter
             {
                 AbandonConsumeOpen(openTask);
 
+                // The wait above ends on the caller's token, which can happen before the linked source has seen the
+                // cancellation. Disposing the source would then drop it, and the client would go on connecting.
+                await linked.CancelAsync().ConfigureAwait(false);
+
                 // The client may wrap the cancellation raised by the dispose token (for example in
                 // BrokerUnreachableException); the caller sees one exception type whatever the client threw.
                 ObjectDisposedException.ThrowIf(

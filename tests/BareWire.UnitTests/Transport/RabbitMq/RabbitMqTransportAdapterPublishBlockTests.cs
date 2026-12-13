@@ -267,10 +267,14 @@ public sealed class RabbitMqTransportAdapterPublishBlockTests
         // Act
         h.RaiseUnblocked();
         await send.WaitAsync(Guard);
-        time.Advance(TimeSpan.FromSeconds(30));
 
-        // Assert
-        await WaitUntilAsync(() => PendingCloseCount(h.Adapter) == 0);
+        // Assert: the background close arms its fake-time budget only once the thread pool runs it, which can
+        // be after any single Advance here, so keep moving time past the budget until the close finishes.
+        await WaitUntilAsync(() =>
+        {
+            time.Advance(TimeSpan.FromSeconds(30));
+            return PendingCloseCount(h.Adapter) == 0;
+        });
     }
 
     private static int PendingCloseCount(RabbitMqTransportAdapter adapter) =>

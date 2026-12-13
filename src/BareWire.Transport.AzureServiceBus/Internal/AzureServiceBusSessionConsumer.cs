@@ -86,6 +86,7 @@ internal sealed partial class AzureServiceBusSessionConsumer : IAsyncDisposable,
 
     private readonly AzureServiceBusShutdownBudget _shutdownBudget;
     private readonly TimeSpan _settlementBudget;
+    private readonly Func<bool>? _isCallerProcessing;
     private readonly TimeProvider _timeProvider;
     private readonly CancellationToken _adapterShutdownToken;
 
@@ -141,6 +142,7 @@ internal sealed partial class AzureServiceBusSessionConsumer : IAsyncDisposable,
         _shutdownBudget = new AzureServiceBusShutdownBudget(
             shutdownBudget ?? AzureServiceBusConsumer.ShutdownDrainBudget);
         _settlementBudget = settlementBudget ?? AzureServiceBusSettlementDrain.Budget;
+        _isCallerProcessing = flowControl.IsCallerProcessing;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _adapterShutdownToken = adapterShutdownToken;
         _acceptGate = new SemaphoreSlim(options.MaxConcurrentSessions, options.MaxConcurrentSessions);
@@ -216,11 +218,11 @@ internal sealed partial class AzureServiceBusSessionConsumer : IAsyncDisposable,
         try
         {
             // The caller may still settle the messages it holds (for example a per-key lane that finishes after
-            // the stop), and the session receivers must stay open for that: wait, bounded and not when the
+            // the stop), and the session receivers must stay open for that: wait while it works, and not when the
             // adapter itself is being disposed, until nothing is in flight or being settled.
             await AzureServiceBusSettlementDrain.WaitForSettlementsAsync(
                 () => _registry.PendingSettlementCount(_consumerId),
-                _settlementBudget, _timeProvider, _logger, _consumerId, _endpointName,
+                _isCallerProcessing, _settlementBudget, _timeProvider, _logger, _consumerId, _endpointName,
                 AzureServiceBusSettlementDrain.PollInterval, _adapterShutdownToken)
                 .ConfigureAwait(false);
         }
@@ -621,7 +623,7 @@ internal sealed partial class AzureServiceBusSessionConsumer : IAsyncDisposable,
         // The unbounded budget leaves the session-lock bound below as the only time limit.
         Task<bool> settled = AzureServiceBusSettlementDrain.WaitForSettlementsAsync(
             () => _registry.SessionPendingSettlementCount(_consumerId, sessionId),
-            TimeSpan.MaxValue, _timeProvider, _logger, _consumerId, _endpointName,
+            isCallerProcessing: null, TimeSpan.MaxValue, _timeProvider, _logger, _consumerId, _endpointName,
             AzureServiceBusSettlementDrain.IdlePollInterval, waitCts.Token);
 
         Task renewWatch = renewTask;

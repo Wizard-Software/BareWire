@@ -9,6 +9,7 @@ using BareWire.Abstractions.Transport;
 using BareWire.Bus;
 using BareWire.Configuration;
 using BareWire.FlowControl;
+using BareWire.Serialization;
 using BareWire.Transport.RabbitMQ;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -183,8 +184,8 @@ public sealed class ReceiveEndpointRunnerOrderingTests
         ServiceProvider provider = services.BuildServiceProvider();
 
         var adapter = new FakeAdapter(messageCount: 24);
-        var deserializerResolver = Substitute.For<IDeserializerResolver>();
-        deserializerResolver.Resolve(Arg.Any<string?>()).Returns(Substitute.For<IMessageDeserializer>());
+        // Not a substitute: the lanes call it concurrently, and NSubstitute then sometimes throws from its call router.
+        var deserializerResolver = new SingleDeserializerResolver(Substitute.For<IMessageDeserializer>());
         var runner = new ReceiveEndpointRunner(
             binding,
             adapter,
@@ -615,8 +616,8 @@ public sealed class ReceiveEndpointRunnerOrderingTests
         services.AddScoped<RecordingRawConsumer>();
         ServiceProvider provider = services.BuildServiceProvider();
 
-        var deserializerResolver = Substitute.For<IDeserializerResolver>();
-        deserializerResolver.Resolve(Arg.Any<string?>()).Returns(Substitute.For<IMessageDeserializer>());
+        // Not a substitute: the lanes call it concurrently, and NSubstitute then sometimes throws from its call router.
+        var deserializerResolver = new SingleDeserializerResolver(Substitute.For<IMessageDeserializer>());
         var runner = new ReceiveEndpointRunner(
             binding,
             adapter,
@@ -840,8 +841,8 @@ public sealed class ReceiveEndpointRunnerOrderingTests
         services.AddScoped<RecordingRawConsumer>();
         ServiceProvider provider = services.BuildServiceProvider();
 
-        var deserializerResolver = Substitute.For<IDeserializerResolver>();
-        deserializerResolver.Resolve(Arg.Any<string?>()).Returns(Substitute.For<IMessageDeserializer>());
+        // Not a substitute: the lanes call it concurrently, and NSubstitute then sometimes throws from its call router.
+        var deserializerResolver = new SingleDeserializerResolver(Substitute.For<IMessageDeserializer>());
         var publishEndpoint = Substitute.For<IPublishEndpoint>();
         var sendEndpointProvider = Substitute.For<ISendEndpointProvider>();
         var flowController = new FlowController(NullLogger<FlowController>.Instance);
@@ -942,6 +943,9 @@ public sealed class ReceiveEndpointRunnerOrderingTests
                 _perKeyOrder.GetOrAdd(key, _ => new ConcurrentQueue<int>()).Enqueue(seq);
             }
 
+            // Full fence between the enqueue and the read of the target. Without it both sides can read the old value
+            // of the other one, and the signal is lost.
+            Interlocked.MemoryBarrier();
             if (_completionOrder.Count >= Volatile.Read(ref _target))
             {
                 _allDone.TrySetResult();
@@ -950,7 +954,8 @@ public sealed class ReceiveEndpointRunnerOrderingTests
 
         internal async Task WaitForCompletionAsync(int count, CancellationToken ct)
         {
-            Volatile.Write(ref _target, count);
+            // Full fence: pairs with the one in RecordAsync.
+            Interlocked.Exchange(ref _target, count);
             if (_completionOrder.Count >= count)
             {
                 _allDone.TrySetResult();
@@ -1109,7 +1114,9 @@ public sealed class ReceiveEndpointRunnerOrderingTests
 
         internal async Task SettledAsync(int count, CancellationToken ct)
         {
-            Volatile.Write(ref _settleTarget, count);
+            // Full fence: pairs with the increment in SettleAsync. With a plain volatile write both sides can read the
+            // old value of the other one, and the signal is lost.
+            Interlocked.Exchange(ref _settleTarget, count);
             if (Volatile.Read(ref _settled) >= count)
             {
                 _allSettled.TrySetResult();

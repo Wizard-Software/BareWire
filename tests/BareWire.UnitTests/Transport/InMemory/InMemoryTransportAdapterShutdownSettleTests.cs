@@ -76,6 +76,42 @@ public sealed class InMemoryTransportAdapterShutdownSettleTests
         logger.Inner.Entries.Should().ContainSingle(e => e.EventId.Name == "LogSettlementBudgetElapsed");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Consume_CallerStillProcessingAfterBudget_KeepsTheDeliveryUntilTheCallerIsDone(bool settles)
+    {
+        // Arrange
+        var fake = new FakeTimeProvider();
+        var logger = new SignalingLogger();
+        using InMemoryTransportAdapter adapter = CreateAdapter(logger, fake);
+        Enqueue(GetQueue(adapter), "m-1");
+        bool processing = true;
+        var flowControl = new FlowControlOptions { IsCallerProcessing = () => Volatile.Read(ref processing) };
+        using var cts = new CancellationTokenSource();
+        await using IAsyncEnumerator<InboundMessage> enumerator =
+            adapter.ConsumeAsync("orders", flowControl, cts.Token).GetAsyncEnumerator(cts.Token);
+        (await enumerator.MoveNextAsync().AsTask().WaitAsync(Guard, TestContext.Current.CancellationToken))
+            .Should().BeTrue();
+        InboundMessage message = enumerator.Current;
+
+        // Act — stop, and let three budgets pass before the caller is done.
+        await cts.CancelAsync();
+        Task end = enumerator.MoveNextAsync().AsTask();
+        Task endObserved = end.ContinueWith(static _ => { }, TaskScheduler.Default);
+        await logger.WaitStarted.Task.WaitAsync(Guard, TestContext.Current.CancellationToken);
+        await FakeTimePump.AdvanceByAsync(fake, InMemorySettlementDrain.Budget * 3, TimeSpan.FromMilliseconds(500));
+        bool endedEarly = endObserved.IsCompleted;
+        if (settles)
+            await adapter.SettleAsync(SettlementAction.Ack, message, TestContext.Current.CancellationToken);
+        Volatile.Write(ref processing, false);
+        await FakeTimePump.AdvanceUntilCompletedAsync(fake, endObserved, TimeSpan.FromMilliseconds(10), Guard);
+
+        // Assert
+        endedEarly.Should().BeFalse("the caller was still working on the delivery");
+        GetQueue(adapter).Occupancy.Should().Be(settles ? 0 : 1);
+    }
+
     [Fact]
     public async Task Consume_StopWithNothingInFlight_ReleasesWithoutWaiting()
     {

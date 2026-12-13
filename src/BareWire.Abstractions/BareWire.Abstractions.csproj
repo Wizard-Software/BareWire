@@ -8,6 +8,8 @@
     <InternalsVisibleTo Include="BareWire" />
     <InternalsVisibleTo Include="BareWire.Transport.RabbitMQ" />
     <InternalsVisibleTo Include="BareWire.Transport.InMemory" />
+    <InternalsVisibleTo Include="BareWire.Transport.AzureServiceBus" />
+    <InternalsVisibleTo Include="BareWire.Transport.Kafka" />
     <InternalsVisibleTo Include="BareWire.UnitTests" />
     <InternalsVisibleTo Include="BareWire.IntegrationTests" />
     <InternalsVisibleTo Include="BareWire.Testing" />

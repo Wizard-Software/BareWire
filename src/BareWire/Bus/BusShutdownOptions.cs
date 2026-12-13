@@ -1,9 +1,9 @@
 namespace BareWire.Bus;
 
 /// <summary>
-/// Configures how long <see cref="BareWireBusControl.StopAsync"/> waits for in-flight work to
-/// settle (drain) before cancelling consumer loops, for transport adapters that opt into the
-/// internal graceful-drain coordination protocol.
+/// Configures how long <see cref="BareWireBusControl.StopAsync"/> waits for in-flight work: for the
+/// drain before consumer loops are cancelled (transport adapters that opt into the internal
+/// graceful-drain coordination protocol) and for running handlers after that.
 /// </summary>
 internal sealed class BusShutdownOptions
 {
@@ -20,7 +20,9 @@ internal sealed class BusShutdownOptions
     /// <summary>
     /// Gets the maximum time <see cref="BareWireBusControl.StopAsync"/> waits for quiescence
     /// before cancelling consumer loops, for a transport adapter that implements the internal
-    /// graceful-drain coordination protocol. Defaults to 10 seconds.
+    /// graceful-drain coordination protocol. Defaults to 10 seconds. After the consumer loops are
+    /// cancelled it also limits the wait for running handlers, for every transport, when the token
+    /// passed to <see cref="BareWireBusControl.StopAsync"/> cannot be cancelled.
     /// </summary>
     /// <remarks>
     /// Message publishing that happens outside of a consumer handler — for example a hosted
@@ -37,4 +39,11 @@ internal sealed class BusShutdownOptions
             field = value;
         }
     } = DefaultDrainTimeout;
+
+    /// <summary>
+    /// Gets how long <see cref="BareWireBusControl.StopAsync"/> still waits after it has closed the bus under a
+    /// running handler. Closing the bus fails a publish the handler is blocked in, so the handler ends and its
+    /// message can be given back to the transport.
+    /// </summary>
+    public TimeSpan InterruptedHandlerGrace { get; init; } = TimeSpan.FromSeconds(5);
 }

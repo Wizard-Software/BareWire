@@ -1,8 +1,11 @@
 using System.Buffers;
+using System.Diagnostics;
+using System.Reflection;
 using System.Threading.Channels;
 using AwesomeAssertions;
 using BareWire.Abstractions;
 using BareWire.Abstractions.Exceptions;
+using BareWire.Abstractions.Observability;
 using BareWire.Abstractions.Routing;
 using BareWire.Abstractions.Serialization;
 using BareWire.Abstractions.Transport;
@@ -10,6 +13,7 @@ using BareWire.Bus;
 using BareWire.FlowControl;
 using BareWire;
 using BareWire.Pipeline;
+using BareWire.UnitTests.Abstractions;
 using BareWire.Serialization;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -24,6 +28,13 @@ public sealed class BareWireBusTests
 {
     // ── Helpers ───────────────────────────────────────────────────────────────
 
+    private static int SendEndpointCacheCount(BareWireBus bus)
+    {
+        FieldInfo field = typeof(BareWireBus).GetField("_sendEndpoints", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("BareWireBus._sendEndpoints was not found.");
+        return ((System.Collections.Concurrent.ConcurrentDictionary<Uri, ISendEndpoint>)field.GetValue(bus)!).Count;
+    }
+
     private static (BareWireBus Bus, ITransportAdapter Adapter, IMessageSerializer Serializer)
         CreateBus(
             int maxPendingPublishes = 1_000,
@@ -31,7 +42,10 @@ public sealed class BareWireBusTests
             IRoutingKeyResolver? routingKeyResolver = null,
             TimeSpan? publisherRetryInitialDelay = null,
             int? publisherMaxSendAttempts = null,
-            TimeSpan? shutdownDrainTimeout = null)
+            TimeSpan? shutdownDrainTimeout = null,
+            IBareWireInstrumentation? instrumentation = null,
+            long? maxPendingBytes = null,
+            IMessageSerializer? serializer = null)
     {
         ITransportAdapter adapter = Substitute.For<ITransportAdapter>();
         adapter.TransportName.Returns("test");
@@ -45,10 +59,13 @@ public sealed class BareWireBusTests
                        messages.Select(static _ => new SendResult(true, 0UL)).ToList());
                });
 
-        IMessageSerializer serializer = Substitute.For<IMessageSerializer>();
-        serializer.ContentType.Returns("application/json");
-        serializer.When(s => s.Serialize(Arg.Any<BusTestMessage>(), Arg.Any<IBufferWriter<byte>>()))
-                  .Do(_ => { /* no-op */ });
+        if (serializer is null)
+        {
+            serializer = Substitute.For<IMessageSerializer>();
+            serializer.ContentType.Returns("application/json");
+            serializer.When(s => s.Serialize(Arg.Any<BusTestMessage>(), Arg.Any<IBufferWriter<byte>>()))
+                      .Do(_ => { /* no-op */ });
+        }
 
         IDeserializerResolver deserializerResolver = Substitute.For<IDeserializerResolver>();
 
@@ -61,6 +78,10 @@ public sealed class BareWireBusTests
             MaxPendingPublishes = maxPendingPublishes,
             FullMode = fullMode,
         };
+        if (maxPendingBytes is { } bytes)
+        {
+            options.MaxPendingBytes = bytes;
+        }
 
         BareWireBus bus = new(
             adapter,
@@ -69,7 +90,7 @@ public sealed class BareWireBusTests
             flowController,
             options,
             NullLogger<BareWireBus>.Instance,
-            new NullInstrumentation(),
+            instrumentation ?? new NullInstrumentation(),
             routingKeyResolver: routingKeyResolver,
             publisherRetryInitialDelay: publisherRetryInitialDelay,
             publisherMaxSendAttempts: publisherMaxSendAttempts,
@@ -153,6 +174,92 @@ public sealed class BareWireBusTests
         }
     }
 
+    // Recorded RecordPublishPending calls in call order.
+    private static List<(string Endpoint, int Delta)> PendingDeltas(IBareWireInstrumentation instrumentation)
+        => instrumentation.ReceivedCalls()
+            .Where(static call => call.GetMethodInfo().Name == nameof(IBareWireInstrumentation.RecordPublishPending))
+            .Select(static call => call.GetArguments())
+            .Select(static args => ((string)args[0]!, (int)args[1]!))
+            .ToList();
+
+    // Makes the substitute serializer write `count` bytes (allocation happens in the test only).
+    private static void WriteBytes(IMessageSerializer serializer, int count)
+        => serializer.When(s => s.Serialize(Arg.Any<BusTestMessage>(), Arg.Any<IBufferWriter<byte>>()))
+            .Do(call => call.ArgAt<IBufferWriter<byte>>(1).Write(new byte[count]));
+
+    // Allocation guards hold only for the JIT-optimized (Release) build: an unoptimized BareWire keeps its
+    // async state machines on the heap (measured 200 B per raw send in Debug against 56 B in Release).
+    private static void SkipUnlessBareWireIsOptimized()
+        => Assert.SkipWhen(
+            typeof(BareWireBus).Assembly.GetCustomAttribute<DebuggableAttribute>()?.IsJITOptimizerDisabled == true,
+            "Allocation guard runs only against a JIT-optimized BareWire build; run with -c Release.");
+
+    // Writes a fixed payload from a static array, so serialization itself allocates nothing per call.
+    private sealed class ZeroAllocationSerializer : IMessageSerializer
+    {
+        private static readonly byte[] Payload = new byte[16];
+
+        public string ContentType => "application/octet-stream";
+
+        public void Serialize<T>(T message, IBufferWriter<byte> output) where T : class
+            => output.Write(Payload);
+    }
+
+    // The cheapest of three rounds: the runtime sometimes allocates a few KB once on the measuring thread. Anything the
+    // calls themselves allocate shows up in every round.
+    private static long AllocatedBytesPerCall(Action<int> makeCalls)
+    {
+        const int callsPerRound = 300;
+        long lowest = long.MaxValue;
+        for (int round = 0; round < 3; round++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            makeCalls(callsPerRound);
+            lowest = Math.Min(lowest, (GC.GetAllocatedBytesForCurrentThread() - before) / callsPerRound);
+        }
+
+        return lowest;
+    }
+
+    private static void SendSynchronously(
+        ISendEndpoint endpoint, ReadOnlyMemory<byte> payload, string contentType, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            Task send = endpoint.SendRawAsync(payload, contentType, CancellationToken.None);
+            if (!send.IsCompletedSuccessfully)
+            {
+                throw new InvalidOperationException("A send suspended; the allocation measurement needs synchronous sends.");
+            }
+        }
+    }
+
+    private static void PublishRawSynchronously(
+        BareWireBus bus, ReadOnlyMemory<byte> payload, string contentType, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            Task publish = bus.PublishRawAsync(payload, contentType, CancellationToken.None);
+            if (!publish.IsCompletedSuccessfully)
+            {
+                throw new InvalidOperationException(
+                    "A publish suspended; the allocation measurement needs synchronous publishes.");
+            }
+        }
+    }
+
+    private static void SendTypedSynchronously(ISendEndpoint endpoint, BusTestMessage message, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            Task send = endpoint.SendAsync(message, CancellationToken.None);
+            if (!send.IsCompletedSuccessfully)
+            {
+                throw new InvalidOperationException("A send suspended; the allocation measurement needs synchronous sends.");
+            }
+        }
+    }
+
     // ── BusId ─────────────────────────────────────────────────────────────────
 
     [Fact]
@@ -163,6 +270,269 @@ public sealed class BareWireBusTests
 
         bus1.BusId.Should().NotBe(bus2.BusId);
         bus1.BusId.Should().NotBe(Guid.Empty);
+    }
+
+    // ── Send accounting ──────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task SendAsync_WhenSent_PendingNetsToZeroAndRecordsPublish()
+    {
+        IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
+        var (bus, adapter, serializer) = CreateBus(instrumentation: instrumentation);
+        WriteBytes(serializer, 9);
+        BatchCapture capture = BatchCapture.Attach(adapter);
+        bus.StartPublishing();
+        ISendEndpoint endpoint = await bus.GetSendEndpoint(new Uri("queue://localhost/reply-q"), CancellationToken.None);
+
+        await endpoint.SendAsync(new BusTestMessage("x"), CancellationToken.None);
+        await capture.WaitForBatchesAsync();
+        await WaitUntilAsync(() => PendingDeltas(instrumentation).Count == 2 && bus.PendingBytes == 0);
+
+        PendingDeltas(instrumentation).Should().Equal(("reply-q", 1), ("reply-q", -1));
+        bus.PendingBytes.Should().Be(0);
+        instrumentation.Received(1).RecordPublish("reply-q", nameof(BusTestMessage), 9);
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task RespondAsync_ToTwoReplyQueues_RecordsPublishUnderOneBoundedTag()
+    {
+        IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
+        var (bus, adapter, serializer) = CreateBus(instrumentation: instrumentation);
+        WriteBytes(serializer, 9);
+        BatchCapture.Attach(adapter);
+        bus.StartPublishing();
+
+        foreach (string replyTo in new[] { "amq.gen-a", "bw.reply.b" })
+        {
+            var ctx = new RespondTestableConsumeContext(
+                Guid.NewGuid(), correlationId: null, conversationId: null, sourceAddress: null,
+                destinationAddress: null, sentTime: null,
+                headers: new Dictionary<string, string> { ["ReplyTo"] = replyTo },
+                contentType: null, rawBody: default, publishEndpoint: bus, sendEndpointProvider: bus);
+            await ctx.RespondAsync(new BusTestMessage("r"), CancellationToken.None);
+        }
+
+        await WaitUntilAsync(() => PendingDeltas(instrumentation).Count == 4 && bus.PendingBytes == 0);
+        instrumentation.Received(2).RecordPublish(BareWireBus.ResponseEndpointTag, nameof(BusTestMessage), 9);
+        instrumentation.DidNotReceive().RecordPublish("amq.gen-a", Arg.Any<string>(), Arg.Any<int>());
+        instrumentation.DidNotReceive().RecordPublish("bw.reply.b", Arg.Any<string>(), Arg.Any<int>());
+        PendingDeltas(instrumentation).Should()
+            .OnlyContain(static d => d.Endpoint == BareWireBus.ResponseEndpointTag);
+        PendingDeltas(instrumentation).Sum(static d => d.Delta).Should().Be(0);
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task SendRawResponseAsync_WhenSent_RecordsPublishAndPendingUnderOneBoundedTag()
+    {
+        IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
+        var (bus, adapter, _) = CreateBus(instrumentation: instrumentation);
+        BatchCapture.Attach(adapter);
+        bus.StartPublishing();
+        var endpoint = (IResponseSendEndpoint)await bus.GetSendEndpoint(
+            new Uri("queue://localhost/mt-reply"), CancellationToken.None);
+
+        await endpoint.SendRawResponseAsync(new byte[9], "application/vnd.masstransit+json",
+            headerContributor: null, CancellationToken.None);
+
+        await WaitUntilAsync(() => PendingDeltas(instrumentation).Count == 2 && bus.PendingBytes == 0);
+        instrumentation.Received(1).RecordPublish(BareWireBus.ResponseEndpointTag, "raw", 9);
+        PendingDeltas(instrumentation).Should().Equal(
+            (BareWireBus.ResponseEndpointTag, 1), (BareWireBus.ResponseEndpointTag, -1));
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task SendRawAsync_WhenSent_PendingNetsToZeroAndRecordsPublish()
+    {
+        IBareWireInstrumentation instrumentation = Substitute.For<IBareWireInstrumentation>();
+        var (bus, adapter, _) = CreateBus(instrumentation: instrumentation);
+        BatchCapture capture = BatchCapture.Attach(adapter);
+        bus.StartPublishing();
+        ISendEndpoint endpoint = await bus.GetSendEndpoint(new Uri("queue://localhost/reply-q"), CancellationToken.None);
+
+        await endpoint.SendRawAsync(new byte[9], "application/octet-stream", CancellationToken.None);
+        await capture.WaitForBatchesAsync();
+        await WaitUntilAsync(() => PendingDeltas(instrumentation).Count == 2 && bus.PendingBytes == 0);
+
+        PendingDeltas(instrumentation).Should().Equal(("reply-q", 1), ("reply-q", -1));
+        bus.PendingBytes.Should().Be(0);
+        instrumentation.Received(1).RecordPublish("reply-q", "raw", 9);
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task SendAsync_WhenByteBudgetExhausted_WaitsUntilPublisherDrains()
+    {
+        var (bus, adapter, serializer) = CreateBus(maxPendingBytes: 16);
+        WriteBytes(serializer, 9);
+        BatchCapture.Attach(adapter);
+        ISendEndpoint endpoint = await bus.GetSendEndpoint(new Uri("queue://localhost/reply-q"), CancellationToken.None);
+        await endpoint.SendAsync(new BusTestMessage("1"), CancellationToken.None);
+
+        Task second = endpoint.SendAsync(new BusTestMessage("2"), CancellationToken.None);
+        second.IsCompleted.Should().BeFalse("the byte budget is exhausted until the publisher drains");
+
+        bus.StartPublishing();
+        await second.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task SendAsync_AfterBusDisposed_ThrowsObjectDisposedException()
+    {
+        var (bus, _, _) = CreateBus();
+        ISendEndpoint endpoint = await bus.GetSendEndpoint(new Uri("queue://localhost/reply-q"), CancellationToken.None);
+        await bus.DisposeAsync();
+
+        Func<Task> act = () => endpoint.SendAsync(new BusTestMessage("x"), CancellationToken.None);
+
+        await act.Should().ThrowAsync<ObjectDisposedException>();
+    }
+
+    [Fact]
+    public async Task SendRawAsync_RepeatedOnCachedEndpoint_AllocatesOnlyTheOutboundMessage()
+    {
+        SkipUnlessBareWireIsOptimized();
+        var (bus, adapter, _) = CreateBus(maxPendingPublishes: 10_000);
+        BatchCapture.Attach(adapter);
+        ISendEndpoint endpoint = await bus.GetSendEndpoint(new Uri("topic:orders"), CancellationToken.None);
+        ReadOnlyMemory<byte> payload = new byte[16];
+        const string contentType = "application/octet-stream";
+
+        SendSynchronously(endpoint, payload, contentType, 1_100);
+
+        Dictionary<string, string> headers = [];
+        var holder = new OutboundMessage[1];
+        long referenceBefore = GC.GetAllocatedBytesForCurrentThread();
+        holder[0] = new OutboundMessage("orders", headers, payload, contentType);
+        long outboundMessageBytes = GC.GetAllocatedBytesForCurrentThread() - referenceBefore;
+
+        long bytesPerSend = AllocatedBytesPerCall(calls => SendSynchronously(endpoint, payload, contentType, calls));
+
+        outboundMessageBytes.Should().BePositive();
+        bytesPerSend.Should().BeLessThanOrEqualTo(outboundMessageBytes,
+            "the byte budget, pending accounting, health check and RecordPublish add no allocation per send");
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_Repeated_AllocatesOnlyTheOutboundMessage()
+    {
+        SkipUnlessBareWireIsOptimized();
+        var (bus, adapter, _) = CreateBus(maxPendingPublishes: 10_000);
+        BatchCapture.Attach(adapter);
+        ReadOnlyMemory<byte> payload = new byte[16];
+        const string contentType = "application/octet-stream";
+
+        PublishRawSynchronously(bus, payload, contentType, 1_100);
+
+        Dictionary<string, string> headers = [];
+        var holder = new OutboundMessage[1];
+        long referenceBefore = GC.GetAllocatedBytesForCurrentThread();
+        holder[0] = new OutboundMessage("", headers, payload, contentType);
+        long outboundMessageBytes = GC.GetAllocatedBytesForCurrentThread() - referenceBefore;
+
+        long bytesPerPublish = AllocatedBytesPerCall(
+            calls => PublishRawSynchronously(bus, payload, contentType, calls));
+
+        outboundMessageBytes.Should().BePositive();
+        bytesPerPublish.Should().BeLessThanOrEqualTo(outboundMessageBytes,
+            "the byte budget, pending accounting, health check and RecordPublish add no allocation per raw publish");
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task SendAsync_RepeatedOnCachedEndpoint_AllocatesOnlyTheSerializedOutboundMessage()
+    {
+        SkipUnlessBareWireIsOptimized();
+        var (bus, adapter, serializer) = CreateBus(
+            maxPendingPublishes: 10_000, serializer: new ZeroAllocationSerializer());
+        BatchCapture.Attach(adapter);
+        ISendEndpoint endpoint = await bus.GetSendEndpoint(new Uri("topic:orders"), CancellationToken.None);
+        var message = new BusTestMessage("x");
+
+        SendTypedSynchronously(endpoint, message, 1_100);
+
+        var sink = new OutboundMessage[1];
+        long referenceBytesPerSend = AllocatedBytesPerCall(calls =>
+        {
+            for (int i = 0; i < calls; i++)
+            {
+                sink[0] = MessagePipeline.ProcessOutboundAsync(message, serializer, "orders", headers: null);
+            }
+        });
+        long bytesPerSend = AllocatedBytesPerCall(calls => SendTypedSynchronously(endpoint, message, calls));
+
+        referenceBytesPerSend.Should().BePositive();
+        bytesPerSend.Should().BeLessThanOrEqualTo(referenceBytesPerSend,
+            "the byte budget, pending accounting, health check and RecordPublish add no allocation per typed send");
+        await bus.DisposeAsync();
+    }
+
+    /// <summary>
+    /// Allocation guard for many writers blocked on a full channel in Wait mode. Runs in a non-parallel collection
+    /// because it reads the process-wide allocation counter.
+    /// </summary>
+    [Collection(AllocationGateIsolation.Name)]
+    public sealed class ManyBlockedWritersAllocationTests
+    {
+        private const int Writers = 1_024;
+        private const int PerWriter = 32;
+        private const long BudgetBytesPerMessage = 768;
+
+        private static readonly IReadOnlyList<SendResult> s_noResults = [];
+
+        private static async Task RunWritersAsync(
+            BareWireBus bus, ReadOnlyMemory<byte> payload, CancellationToken token)
+        {
+            Task[] tasks = new Task[Writers];
+            for (int w = 0; w < Writers; w++)
+            {
+                tasks[w] = Task.Run(async () =>
+                {
+                    for (int i = 0; i < PerWriter; i++)
+                        await bus.PublishRawAsync(payload, "application/octet-stream", token);
+                }, CancellationToken.None);
+            }
+
+            await Task.WhenAll(tasks);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PublishRawAsync_ManyWritersBlockedInWaitMode_AllocatesBelowTheTargetPerMessage(
+            bool cancellableToken)
+        {
+            SkipUnlessBareWireIsOptimized();
+            using CancellationTokenSource cts = new();
+            CancellationToken token = cancellableToken ? cts.Token : CancellationToken.None;
+            var (bus, adapter, _) = CreateBus(maxPendingPublishes: 8);
+
+            // A slow transport keeps the small channel full, so almost every writer waits for space.
+            adapter.SendBatchAsync(Arg.Any<IReadOnlyList<OutboundMessage>>(), Arg.Any<CancellationToken>())
+                .Returns(async _ =>
+                {
+                    await Task.Delay(1, CancellationToken.None);
+                    return s_noResults;
+                });
+            bus.StartPublishing();
+            ReadOnlyMemory<byte> payload = new byte[16];
+
+            await RunWritersAsync(bus, payload, token); // warm-up: JIT, pools, thread-pool growth
+
+            GC.Collect();
+            long before = GC.GetTotalAllocatedBytes(precise: true);
+            await RunWritersAsync(bus, payload, token);
+            long after = GC.GetTotalAllocatedBytes(precise: true);
+
+            long bytesPerMessage = (after - before) / (Writers * PerWriter);
+            bytesPerMessage.Should().BeLessThan(BudgetBytesPerMessage,
+                "blocked writers in Wait mode must not allocate a wait operation per wake-up");
+            await bus.DisposeAsync();
+        }
     }
 
     // ── PublishAsync ─────────────────────────────────────────────────────────
@@ -569,6 +939,35 @@ public sealed class BareWireBusTests
         endpointA.Should().NotBeSameAs(endpointB);
         endpointA.Address.Should().Be(addressA);
         endpointB.Address.Should().Be(addressB);
+
+        await bus.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task GetSendEndpoint_WithCorrelationIdQuery_DoesNotCacheEndpoint()
+    {
+        var (bus, _, _) = CreateBus();
+        Uri cachedAddress = new("rabbitmq://localhost/reply-q");
+
+        for (int i = 0; i < 50; i++)
+        {
+            // The two reply shapes of ConsumeContext.RespondAsync: a ReplyTo queue with its own
+            // correlation-id query, and a sender-chosen reply queue without a query (ReplyTo without
+            // a correlation-id, or the MassTransit responseAddress).
+            Uri replyAddress = new($"queue://localhost/reply-q?correlation-id={Guid.NewGuid():D}");
+            Uri senderChosenQueue = new($"queue://localhost/reply-{i}");
+
+            ISendEndpoint replyEndpoint = await bus.GetSendEndpoint(replyAddress, CancellationToken.None);
+            replyEndpoint.Address.Should().Be(replyAddress);
+
+            ISendEndpoint queueEndpoint = await bus.GetSendEndpoint(senderChosenQueue, CancellationToken.None);
+            queueEndpoint.Address.Should().Be(senderChosenQueue);
+
+            await bus.GetSendEndpoint(cachedAddress, CancellationToken.None);
+        }
+
+        // Only the rabbitmq:// address without a query is cached, once.
+        SendEndpointCacheCount(bus).Should().Be(1);
 
         await bus.DisposeAsync();
     }

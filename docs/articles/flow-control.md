@@ -37,9 +37,14 @@ Limits the number of messages waiting to be sent. When the publish buffer is ful
 ```csharp
 builder.Services.AddSingleton(new PublishFlowControlOptions
 {
-    MaxPendingPublishes = 500
+    MaxPendingPublishes = 500,
+    MaxPendingBytes = 16 * 1024 * 1024  // 16 MiB; the default is 256 MiB
 });
 ```
+
+Both limits must be greater than zero; the bus fails to start with a `BareWireConfigurationException`
+otherwise. `MaxPendingBytes` applies to the default `FullMode = Wait`. A single message larger than
+`MaxPendingBytes` is not rejected: it waits until no other message is pending and is then sent.
 
 ## Health Alerts
 
@@ -52,6 +57,12 @@ BareWire reports health status based on flow control utilization:
 | Buffer full | Unhealthy |
 
 Health checks are available via the standard ASP.NET Core health check pipeline at `/health/ready`.
+
+The bus also logs a `Warning` when the publish backlog reaches 90% of `MaxPendingPublishes` or of
+`MaxPendingBytes`. The backlog includes messages blocked on a full buffer, the batch being sent and, for
+`MaxPendingBytes`, publishers waiting for the byte budget, so it can exceed 100%. Each limit logs once per
+crossing and is armed again only after the backlog has fallen below 80%, so an overload does not flood the
+log. With limits so small that one sent batch empties most of the backlog, every burst is a new crossing.
 
 ## Load Testing
 

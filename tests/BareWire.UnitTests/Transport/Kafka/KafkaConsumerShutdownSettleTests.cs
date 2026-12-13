@@ -29,7 +29,11 @@ public sealed class KafkaConsumerShutdownSettleTests
         private readonly BlockingCollection<ConsumeResult<byte[], byte[]>> _results = [];
         private readonly CancellationTokenSource _unblock = new();
 
-        internal Rig(long[] offsets, TimeProvider? timeProvider = null, CancellationToken adapterShutdownToken = default)
+        internal Rig(
+            long[] offsets,
+            TimeProvider? timeProvider = null,
+            Func<bool>? isCallerProcessing = null,
+            CancellationToken adapterShutdownToken = default)
         {
             Native = Substitute.For<IConsumer<byte[], byte[]>>();
             Channel = System.Threading.Channels.Channel.CreateBounded<InboundMessage>(10);
@@ -51,7 +55,8 @@ public sealed class KafkaConsumerShutdownSettleTests
 
             Consumer = new KafkaConsumer(
                 Native, Channel, Registry, ConsumerId, Topic, Logger,
-                timeProvider: timeProvider, adapterShutdownToken: adapterShutdownToken);
+                isCallerProcessing: isCallerProcessing, timeProvider: timeProvider,
+                adapterShutdownToken: adapterShutdownToken);
             Registry.Register(ConsumerId, Consumer);
             Consumer.StartLoop();
         }
@@ -189,6 +194,33 @@ public sealed class KafkaConsumerShutdownSettleTests
         rig.Native.DidNotReceive().StoreOffset(Arg.Any<TopicPartitionOffset>());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StopAsync_CallerStillProcessingAfterBudget_ClosesOnlyWhenTheCallerIsDone(bool settles)
+    {
+        // Arrange
+        var fake = new FakeTimeProvider();
+        bool processing = true;
+        await using var rig = new Rig([7], fake, isCallerProcessing: () => Volatile.Read(ref processing));
+        InboundMessage m7 = await rig.ReadAsync();
+
+        // Act — three budgets pass before the caller is done.
+        Task stop = rig.Consumer.StopAsync();
+        await WaitUntilStoppedOrWaitingAsync(stop, rig);
+        await FakeTimePump.AdvanceByAsync(fake, KafkaSettlementDrain.Budget * 3, TimeSpan.FromMilliseconds(500));
+        bool stoppedEarly = stop.IsCompleted;
+        if (settles && !stoppedEarly)
+            await AckLikeAdapterAsync(rig, m7);
+        Volatile.Write(ref processing, false);
+        await FakeTimePump.AdvanceUntilCompletedAsync(fake, stop, TimeSpan.FromMilliseconds(10), Guard);
+
+        // Assert
+        stoppedEarly.Should().BeFalse("the caller was still working on the message");
+        rig.Native.Received(settles ? 1 : 0).StoreOffset(Arg.Is<TopicPartitionOffset>(t => t.Offset.Value == 8));
+        rig.Native.Received(1).Close();
+    }
+
     [Fact]
     public async Task StopAsync_NoInFlight_ClosesWithoutWaiting()
     {
@@ -247,7 +279,7 @@ public sealed class KafkaConsumerShutdownSettleTests
     {
         // Arrange — the adapter is being disposed; fake time is never advanced, so any wait would hang.
         var fake = new FakeTimeProvider();
-        await using var rig = new Rig([7], fake, new CancellationToken(canceled: true));
+        await using var rig = new Rig([7], fake, adapterShutdownToken: new CancellationToken(canceled: true));
         _ = await rig.ReadAsync();
 
         // Act

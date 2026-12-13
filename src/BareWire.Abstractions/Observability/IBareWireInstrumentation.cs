@@ -11,7 +11,9 @@ namespace BareWire.Abstractions.Observability;
 /// When <c>BareWire.Observability</c> is not registered, a no-op
 /// <c>NullInstrumentation</c> implementation is used automatically —
 /// Core operates normally with zero observability overhead.
-/// Implementations must be thread-safe.
+/// Implementations must be thread-safe and should not throw. The bus catches an exception thrown while it
+/// publishes or consumes, logs it and continues without that measurement or span. Repeated failures are logged at
+/// most once a minute by the publisher and by each receive endpoint.
 /// </remarks>
 public interface IBareWireInstrumentation
 {
@@ -63,7 +65,10 @@ public interface IBareWireInstrumentation
     /// Records a successful publish: increments the <c>barewire.messages.published</c> counter
     /// and records a sample in the <c>barewire.message.size</c> histogram.
     /// </summary>
-    /// <param name="endpoint">The target exchange or topic name.</param>
+    /// <param name="endpoint">
+    /// The routing key the message was published or sent with (an empty string for <c>PublishRawAsync</c>).
+    /// Responses sent with <c>RespondAsync</c> use a fixed value instead of the reply queue name.
+    /// </param>
     /// <param name="messageType">The fully-qualified or short message type name.</param>
     /// <param name="messageSize">The serialized payload size in bytes.</param>
     void RecordPublish(string endpoint, string messageType, int messageSize);
@@ -127,17 +132,30 @@ public interface IBareWireInstrumentation
     /// Pass a positive <paramref name="delta"/> when a message is enqueued and a negative delta
     /// when it is dequeued.
     /// </summary>
-    /// <param name="endpoint">The target exchange or topic name.</param>
+    /// <param name="endpoint">
+    /// The routing key of the pending message (an empty string for <c>PublishRawAsync</c>), or the fixed value
+    /// <c>(reply)</c> for a response sent with <c>RespondAsync</c>.
+    /// </param>
     /// <param name="delta">The change in pending publish count.</param>
     void RecordPublishPending(string endpoint, int delta);
 
     /// <summary>
     /// Records a rejected publish: increments the <c>barewire.publish.rejected</c> counter.
-    /// Call this when <c>BoundedChannelFullMode.DropWrite</c> drops a message because
-    /// the outgoing channel is at capacity.
+    /// Called when the outgoing channel of the bus discards a message because it is full under a drop mode of
+    /// <c>PublishFlowControlOptions.FullMode</c>: <c>DropWrite</c> discards the message being written,
+    /// <c>DropNewest</c> the newest buffered message and <c>DropOldest</c> the oldest buffered message.
     /// </summary>
-    /// <param name="endpoint">The target exchange or topic name.</param>
-    /// <param name="messageType">The fully-qualified or short message type name.</param>
+    /// <param name="endpoint">
+    /// The routing key of the discarded message (an empty string for <c>PublishRawAsync</c>). For a response
+    /// (typed or raw, for example sent with <c>RespondAsync</c>) it is the fixed value <c>(reply)</c> in every drop
+    /// mode, as for <see cref="RecordPublish"/>.
+    /// </param>
+    /// <param name="messageType">
+    /// Under <c>DropWrite</c>, the type the write path reports to <see cref="RecordPublish"/>: the CLR type name,
+    /// or <c>raw</c> for raw payloads. Under <c>DropNewest</c> and <c>DropOldest</c>, the value of the
+    /// <c>BW-MessageType</c> header of the discarded message, or <c>unknown</c> when it has none (raw publishes and
+    /// messages sent through <c>ISendEndpoint</c>).
+    /// </param>
     void RecordPublishRejected(string endpoint, string messageType);
 
     /// <summary>

@@ -875,11 +875,13 @@ public sealed class SqsTransportAdapterConsumerTests
         Task[] endpoints = [.. Enumerable.Range(0, 4).Select(i => RunEndpointAsync($"endpoint-{i}"))];
 
         await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+        // Read before the cancellation: a cancelled call gives its slots back, but this counter still holds them.
+        long maxHeldWhileRunning = Interlocked.Read(ref maxHeld);
         int batchCallsWhileRunning = Volatile.Read(ref batchCalls);
         await cts.CancelAsync();
         await Task.WhenAll(endpoints).WaitAsync(_guard, TestContext.Current.CancellationToken);
 
-        Interlocked.Read(ref maxHeld).Should().BeLessThanOrEqualTo(limit);
+        maxHeldWhileRunning.Should().BeInRange(1, limit);
         batchCallsWhileRunning.Should().Be(0, "nothing is over-received, so nothing is handed back");
     }
 

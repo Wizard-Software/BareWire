@@ -241,11 +241,45 @@ internal sealed partial class InMemoryRequestClient<TRequest> : IRequestClient<T
 
             OutboundMessage outbound = BuildRequest(request, requestId, activity);
 
-            return await _adapter.SendBatchAsync([outbound], cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<SendResult> results = await _adapter.SendBatchAsync([outbound], cancellationToken)
+                .ConfigureAwait(false);
+
+            // Only a request the transport accepted counts as published.
+            if (results.Count == 1 && results[0].IsConfirmed)
+            {
+                RecordRequestPublished(_routingKey, outbound.Body.Length);
+            }
+
+            return results;
         }
         finally
         {
+            StopActivity(activity);
+        }
+    }
+
+    // The request is already sent: failing metrics must not fail it while the responder is handling it.
+    private void RecordRequestPublished(string endpoint, int bodyLength)
+    {
+        try
+        {
+            _instrumentation?.RecordPublish(endpoint, typeof(TRequest).Name, bodyLength);
+        }
+        catch (Exception ex)
+        {
+            LogTelemetryFailed(ex.GetType().Name);
+        }
+    }
+
+    private void StopActivity(Activity? activity)
+    {
+        try
+        {
             activity?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            LogTelemetryFailed(ex.GetType().Name);
         }
     }
 
@@ -306,4 +340,8 @@ internal sealed partial class InMemoryRequestClient<TRequest> : IRequestClient<T
     [LoggerMessage(Level = LogLevel.Debug,
         Message = "A request of type '{RequestType}' timed out waiting for a reply.")]
     private partial void LogRequestTimedOut(string requestType);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "Recording telemetry of a request failed with {ExceptionType}; the request is not affected.")]
+    private partial void LogTelemetryFailed(string exceptionType);
 }

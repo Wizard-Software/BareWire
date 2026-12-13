@@ -1,3 +1,5 @@
+using System.Globalization;
+using BareWire.Abstractions;
 using BareWire.Abstractions.Exceptions;
 
 namespace BareWire.Configuration;
@@ -30,6 +32,27 @@ internal static class ConfigurationValidator
 
         ValidateTransport(transportRegistered);
         ValidateReceiveEndpoints(configurator);
+    }
+
+    /// <summary>
+    /// Validates the publish-side limits. Runs when the bus is created, because the outgoing channel is sized then.
+    /// </summary>
+    /// <exception cref="BareWireConfigurationException">Thrown when a limit is not greater than zero.</exception>
+    internal static void ValidatePublishFlowControl(PublishFlowControlOptions options)
+    {
+        ThrowIfNotPositive(nameof(PublishFlowControlOptions.MaxPendingPublishes), options.MaxPendingPublishes);
+        ThrowIfNotPositive(nameof(PublishFlowControlOptions.MaxPendingBytes), options.MaxPendingBytes);
+
+        static void ThrowIfNotPositive(string option, long value)
+        {
+            if (value <= 0)
+            {
+                throw new BareWireConfigurationException(
+                    optionName: $"{nameof(PublishFlowControlOptions)}.{option}",
+                    optionValue: value.ToString(CultureInfo.InvariantCulture),
+                    expectedValue: "A value greater than zero");
+            }
+        }
     }
 
     private static void ValidateTransport(bool transportRegistered)
