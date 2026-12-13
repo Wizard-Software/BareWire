@@ -138,8 +138,33 @@ public sealed class RabbitMqTransportAdapterConnectionLockTests
         adapter.CreateConnection = (_, _) => Task.FromResult(connection);
         await EnsureConnectedAsync(adapter, CancellationToken.None).WaitAsync(Guard);
 
-        await adapter.DisposeAsync();
+        // The abandoned attempt has ended, so the dispose has nothing to wait for.
+        await adapter.DisposeAsync().AsTask().WaitAsync(Guard);
         await AssertClosedAndDisposedOnceAsync(connection);
+    }
+
+    [Fact]
+    public async Task EnsureConnectedAsync_WhenCallerCancels_CancelsTheConnectionAttempt()
+    {
+        // Arrange
+        await using RabbitMqTransportAdapter adapter = CreateAdapter();
+        var attempt = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        adapter.CreateConnection = async (_, cancellationToken) =>
+        {
+            attempt.TrySetResult(cancellationToken);
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return null!;
+        };
+        using var callerCts = new CancellationTokenSource();
+        Task connecting = EnsureConnectedAsync(adapter, callerCts.Token);
+        CancellationToken attemptToken = await attempt.Task.WaitAsync(Guard);
+
+        // Act
+        await callerCts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting.WaitAsync(Guard));
+
+        // Assert
+        attemptToken.IsCancellationRequested.Should().BeTrue("nobody waits for this connection any more");
     }
 
     [Fact]
