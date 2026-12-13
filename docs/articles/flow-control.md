@@ -59,9 +59,10 @@ BareWire reports health status based on flow control utilization:
 Health checks are available via the standard ASP.NET Core health check pipeline at `/health/ready`.
 
 The bus also logs a `Warning` when the publish backlog reaches 90% of `MaxPendingPublishes` or of
-`MaxPendingBytes`. The backlog includes messages blocked on a full buffer and the batch being sent, so it
-can exceed 100%. Each limit logs once per crossing and is armed again only after the backlog has fallen
-below 80%, so an overload does not flood the log.
+`MaxPendingBytes`. The backlog includes messages blocked on a full buffer, the batch being sent and, for
+`MaxPendingBytes`, publishers waiting for the byte budget, so it can exceed 100%. Each limit logs once per
+crossing and is armed again only after the backlog has fallen below 80%, so an overload does not flood the
+log. With limits so small that one sent batch empties most of the backlog, every burst is a new crossing.
 
 ## Load Testing
 

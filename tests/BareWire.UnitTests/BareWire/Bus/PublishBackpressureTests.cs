@@ -248,6 +248,80 @@ public sealed class PublishBackpressureTests
         await bus.DisposeAsync();
     }
 
+    [Fact]
+    public async Task PublishRawAsync_EverySentBatchFreesALargeShareOfAnExhaustedBudget_DoesNotLogPerBatch()
+    {
+        // The budget holds 64 messages, and one batch can send all of them: the admitted bytes swing between 0 and 100%
+        // while most publishers keep waiting.
+        CapturingLogger logger = new();
+        int batches = 0;
+        RecordingTransportAdapter transport = new()
+        {
+            OnSend = async _ =>
+            {
+                Interlocked.Increment(ref batches);
+                await Task.Delay(1, CancellationToken.None);
+            },
+        };
+        var (bus, _) = CreateBus(maxPendingPublishes: 100_000, maxPendingBytes: 256,
+            fullMode: BoundedChannelFullMode.Wait, logger: logger, transport: transport);
+
+        async Task PublishTenAsync()
+        {
+            for (int i = 0; i < 10; i++)
+                await bus.PublishRawAsync(new byte[4], "application/octet-stream", CancellationToken.None);
+        }
+
+        Task[] publishers = [.. Enumerable.Range(0, 1_024).Select(_ => PublishTenAsync())];
+        logger.ByteAlerts.Should().Be(1);
+        bus.StartPublishing();
+        await Task.WhenAll(publishers).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        await bus.DisposeAsync();
+
+        // Not exactly one: the backlog really ends with the last publishers, and can rise once more before that.
+        int sentBatches = Volatile.Read(ref batches);
+        sentBatches.Should().BeGreaterThanOrEqualTo(160, "a batch holds at most 64 of the 10240 messages");
+        logger.ByteAlerts.Should().BeLessThan(sentBatches / 20, "publishers were waiting for the budget all the time");
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_PublishersWaitForABudgetUsedBelowTheThreshold_LogsTheAlert()
+    {
+        CapturingLogger logger = new();
+        var (bus, _) = CreateBus(
+            maxPendingBytes: 100, fullMode: BoundedChannelFullMode.Wait, logger: logger);
+        await PublishBytesAsync(bus, 40); // loop not started: stays pending
+        await PublishBytesAsync(bus, 40);
+        logger.ByteAlerts.Should().Be(0, "80% of the budget is used");
+
+        Task[] waiting = [.. Enumerable.Range(0, 5).Select(_ => PublishBytesAsync(bus, 40))];
+
+        bus.PendingBytes.Should().Be(80);
+        logger.ByteAlerts.Should().Be(1, "five publishers wait because the budget is exhausted for them");
+        await bus.DisposeAsync();
+        await Assert.ThrowsAsync<ChannelClosedException>(() => Task.WhenAll(waiting).WaitAsync(s_limit));
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_WaitingPublishersAreCancelled_TheAlertIsArmedAgain()
+    {
+        CapturingLogger logger = new();
+        var (bus, _) = CreateBus(
+            maxPendingBytes: 100, fullMode: BoundedChannelFullMode.Wait, logger: logger);
+        await PublishBytesAsync(bus, 70); // loop not started: stays pending
+
+        for (int crossing = 1; crossing <= 2; crossing++)
+        {
+            using CancellationTokenSource cts = new();
+            Task waiting = bus.PublishRawAsync(new byte[40], "application/octet-stream", cts.Token);
+            logger.ByteAlerts.Should().Be(crossing, "110 bytes are pending or waiting");
+            await cts.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        }
+
+        await bus.DisposeAsync();
+    }
+
     private sealed class PublishCounters
     {
         public int PendingSum;

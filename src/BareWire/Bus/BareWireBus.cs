@@ -52,6 +52,9 @@ internal sealed partial class BareWireBus : IBus
     private int _pendingMessages;
     private long _pendingBytes;
 
+    // Body bytes of the publishers waiting in ReserveByteBudgetAsync. Only the byte alert uses them.
+    private long _waitingBytes;
+
     // 1 once the 90% alert of that limit was logged, until the backlog falls below 80%.
     private int _messageAlertRaised;
     private int _byteAlertRaised;
@@ -693,8 +696,8 @@ internal sealed partial class BareWireBus : IBus
             or ArgumentException
             or NotSupportedException;
 
-    // One log entry when a limit reaches 90%. The next one needs a drop below 80% first (see ReleasePending), so a
-    // backlog hovering at the threshold does not flood the log.
+    // One log entry when the backlog reaches 90% of a limit. The next one needs a drop below 80% first (see
+    // RearmAlerts), so a backlog hovering at the threshold does not flood the log.
     private void CheckPublishHealthAlert()
     {
         // Without the message being published now. Counts the batch being sent as well, like the byte counter.
@@ -703,15 +706,39 @@ internal sealed partial class BareWireBus : IBus
         if (TryRaiseAlert(ref _messageAlertRaised, utilization))
             LogPublishBackpressureAlert(_logger, utilization, pending, _publishFlowControl.MaxPendingPublishes);
 
-        long pendingBytes = Interlocked.Read(ref _pendingBytes);
-        double bytesUtilization = (double)pendingBytes / _publishFlowControl.MaxPendingBytes * 100.0;
+        long backlogBytes = ReadBacklogBytes();
+        double bytesUtilization = (double)backlogBytes / _publishFlowControl.MaxPendingBytes * 100.0;
         if (TryRaiseAlert(ref _byteAlertRaised, bytesUtilization))
-            LogPublishBackpressureByteAlert(_logger, bytesUtilization, pendingBytes, _publishFlowControl.MaxPendingBytes);
+        {
+            LogPublishBackpressureByteAlert(
+                _logger, bytesUtilization, backlogBytes, _publishFlowControl.MaxPendingBytes);
+        }
 
         static bool TryRaiseAlert(ref int raised, double utilization) =>
             utilization >= 90.0
             && Volatile.Read(ref raised) == 0
             && Interlocked.CompareExchange(ref raised, 1, 0) == 0;
+    }
+
+    private void RearmAlerts()
+    {
+        Rearm(ref _messageAlertRaised, Volatile.Read(ref _pendingMessages), _publishFlowControl.MaxPendingPublishes);
+        Rearm(ref _byteAlertRaised, ReadBacklogBytes(), _publishFlowControl.MaxPendingBytes);
+
+        static void Rearm(ref int raised, double used, double limit)
+        {
+            if (Volatile.Read(ref raised) != 0 && used / limit < 0.8)
+                Volatile.Write(ref raised, 0);
+        }
+    }
+
+    // Pending bytes plus those of the publishers waiting for the budget. Without the latter every sent batch would look
+    // like the end of the overload. The waiting bytes are read first: an admitted publisher adds its bytes to the
+    // pending ones before it leaves the waiting ones, so it is never missed.
+    private long ReadBacklogBytes()
+    {
+        long waiting = Interlocked.Read(ref _waitingBytes);
+        return waiting + Interlocked.Read(ref _pendingBytes);
     }
 
     // ── Byte-level tracking helpers ───────────────────────────────────────────
@@ -744,10 +771,13 @@ internal sealed partial class BareWireBus : IBus
         }
 
         Interlocked.Increment(ref _byteBudgetWaiterCount);
+        Interlocked.Add(ref _waitingBytes, bodyLength);
         bool woken = false;
         bool claimed = false;
         try
         {
+            CheckPublishHealthAlert();
+
             // Once the bus is closing nobody waits: the write fails on the completed channel, and its rollback wakes
             // the next publisher.
             while (!_disposed && !((claimed || !ByteBudgetClaimed) && FitsByteBudget(bodyLength)))
@@ -765,11 +795,14 @@ internal sealed partial class BareWireBus : IBus
             }
 
             AddPending(bodyLength);
+            Interlocked.Add(ref _waitingBytes, -bodyLength);
         }
         catch
         {
             // Cancelled: the publisher gives up and its message is never written.
             Interlocked.Decrement(ref _byteBudgetWaiterCount);
+            Interlocked.Add(ref _waitingBytes, -bodyLength);
+            RearmAlerts();
             throw;
         }
         finally
@@ -817,20 +850,12 @@ internal sealed partial class BareWireBus : IBus
 
     private void ReleasePending(int messages, long bytes)
     {
-        int pending = Interlocked.Add(ref _pendingMessages, -messages);
-        long pendingBytes = Interlocked.Add(ref _pendingBytes, -bytes);
-
-        RearmAlert(ref _messageAlertRaised, pending, _publishFlowControl.MaxPendingPublishes);
-        RearmAlert(ref _byteAlertRaised, pendingBytes, _publishFlowControl.MaxPendingBytes);
+        Interlocked.Add(ref _pendingMessages, -messages);
+        Interlocked.Add(ref _pendingBytes, -bytes);
+        RearmAlerts();
 
         // Signal a waiter in ReserveByteBudgetAsync that space may be available.
         ReleaseByteSemaphore();
-
-        static void RearmAlert(ref int raised, double used, double limit)
-        {
-            if (Volatile.Read(ref raised) != 0 && used / limit < 0.8)
-                Volatile.Write(ref raised, 0);
-        }
     }
 
     // Runs synchronously inside some writer's TryWrite, only in the Drop modes. Reads the mode from
@@ -938,9 +963,10 @@ internal sealed partial class BareWireBus : IBus
         ILogger logger, double utilization, int pending, int capacity);
 
     [LoggerMessage(Level = LogLevel.Warning,
-        Message = "Publish byte back-pressure alert: {BytesUtilization:F1}% byte budget used ({PendingBytes}/{MaxBytes} bytes).")]
+        Message = "Publish byte back-pressure alert: {BytesUtilization:F1}% of the byte budget needed " +
+                  "({BacklogBytes}/{MaxBytes} bytes pending or waiting).")]
     private static partial void LogPublishBackpressureByteAlert(
-        ILogger logger, double bytesUtilization, long pendingBytes, long maxBytes);
+        ILogger logger, double bytesUtilization, long backlogBytes, long maxBytes);
 
     [LoggerMessage(Level = LogLevel.Error,
         Message = "Publisher loop terminated with unexpected error.")]
