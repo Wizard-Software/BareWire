@@ -23,6 +23,7 @@ internal sealed partial class BareWireBus : IBus
         new Dictionary<string, string>();
 
     private readonly ITransportAdapter? _adapter;
+    private readonly IPublishDestinationValidator? _destinationValidator;
     private readonly ISerializerResolver _serializerResolver;
     private readonly MessagePipeline _pipeline;
     private readonly FlowController _flowController;
@@ -124,6 +125,7 @@ internal sealed partial class BareWireBus : IBus
         // BareWireConfigurationException FIRST, instead of a raw NRE/InvalidOperationException leaking
         // out during DI graph construction.
         _adapter = adapter;
+        _destinationValidator = adapter as IPublishDestinationValidator;
         _serializerResolver = serializerResolver ?? throw new ArgumentNullException(nameof(serializerResolver));
         _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
         _flowController = flowController ?? throw new ArgumentNullException(nameof(flowController));
@@ -299,6 +301,10 @@ internal sealed partial class BareWireBus : IBus
             }
 
             ContributeOutboundHeaders(serializer, mergedHeaders);
+
+            // Fail here, where the caller sees it and the message type is known. The publisher loop can only log.
+            if (_destinationValidator is not null && !mergedHeaders.ContainsKey("BW-Exchange"))
+                _destinationValidator.ThrowIfNoDefaultDestination(typeof(T));
 
             OutboundMessage outbound = MessagePipeline.ProcessOutboundAsync(
                 message,

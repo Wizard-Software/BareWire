@@ -17,7 +17,7 @@ namespace BareWire.Transport.RabbitMQ;
 
 internal sealed partial class RabbitMqTransportAdapter
     : ITransportAdapter, IConsumerChannelManager, IDurableParkSettlement, ITransportHealthSource,
-      IDelayedRedeliveryTransport, IAsyncDisposable
+      IDelayedRedeliveryTransport, IPublishDestinationValidator, IAsyncDisposable
 {
     private readonly RabbitMqTransportOptions _options;
     private readonly TimeProvider _timeProvider;
@@ -141,6 +141,24 @@ internal sealed partial class RabbitMqTransportAdapter
         TransportCapabilities.FlowControl |
         TransportCapabilities.DelayedRedelivery;
 
+    /// <inheritdoc/>
+    public void ThrowIfNoDefaultDestination(Type messageType)
+    {
+        ArgumentNullException.ThrowIfNull(messageType);
+
+        if (!string.IsNullOrEmpty(_options.DefaultExchange))
+        {
+            return;
+        }
+
+        throw new BareWireConfigurationException(
+            optionName: "Exchange",
+            optionValue: null,
+            expectedValue: $"an exchange for message type '{messageType.FullName ?? messageType.Name}': call " +
+                           $"MapExchange<{messageType.Name}>(...) or DefaultExchange(...), or pass the BW-Exchange " +
+                           "header to PublishAsync");
+    }
+
     /// <remarks>
     /// Assumes a single-writer caller (the bus publisher loop): batches are not sent concurrently.
     /// The mapping-epoch memoization fields are read/written here without synchronization and rely
@@ -233,17 +251,20 @@ internal sealed partial class RabbitMqTransportAdapter
                         ? headerExchange!
                         : _options.DefaultExchange;
 
-                    // Fail-fast: throw only when the caller did NOT supply a BW-Exchange header AND no
-                    // DefaultExchange is configured. If the header is present (even as ""), honour it —
-                    // BareWireSendEndpoint uses BW-Exchange="" for the queue: scheme (AMQP default exchange).
-                    if (!hasExchangeHeader && string.IsNullOrEmpty(_options.DefaultExchange))
+                    // No BW-Exchange header and no DefaultExchange. A typed publish fails earlier, in
+                    // ThrowIfNoDefaultDestination; raw publishes, sends and stored outbox rows get here. Reject only
+                    // this message: an exception would fail the whole batch, and the bus would retry it, sending the
+                    // messages before this one again and never those after it. A present header is honoured even
+                    // when empty: BareWireSendEndpoint uses BW-Exchange="" for the queue: scheme.
+                    if (!hasExchangeHeader && string.IsNullOrEmpty(exchange))
                     {
-                        throw new BareWireConfigurationException(
-                            optionName: "Exchange",
-                            optionValue: exchange,
-                            expectedValue: "No exchange resolved for the outbound message. " +
-                                           "Configure a DefaultExchange, call MapExchange<T>(), " +
-                                           "or pass the BW-Exchange header on each publish call per ADR-002.");
+                        LogNoExchangeResolved(
+                            outbound.Headers.TryGetValue("BW-MessageType", out string? messageType)
+                                ? messageType
+                                : "unknown",
+                            outbound.RoutingKey);
+                        results[next] = new SendResult(IsConfirmed: false, DeliveryTag: 0);
+                        continue;
                     }
 
                     ulong deliveryTag = (ulong)Interlocked.Increment(ref _deliveryTagCounter);
@@ -1284,6 +1305,13 @@ internal sealed partial class RabbitMqTransportAdapter
     [LoggerMessage(Level = LogLevel.Debug,
         Message = "Closing the topology channel was abandoned because the adapter is being disposed.")]
     private partial void LogTopologyChannelCloseAbandoned(Exception ex);
+
+    // Logs only the message type and the routing key, like the diagnostic below; never the body or other headers.
+    [LoggerMessage(Level = LogLevel.Error,
+        Message = "Message of type '{MessageType}' with routing key '{RoutingKey}' was not sent: no exchange is " +
+                  "configured for it. Call MapExchange<T>(...) or DefaultExchange(...), or pass the BW-Exchange " +
+                  "header. Reported as not confirmed; the rest of the batch is sent.")]
+    private partial void LogNoExchangeResolved(string messageType, string routingKey);
 
     // Guaranteed-routing return diagnostic. Logs only the exchange and routing key — both are topology
     // structure (the routing key on the send path is derived from the message type / an explicit mapping,

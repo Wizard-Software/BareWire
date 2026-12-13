@@ -1,7 +1,6 @@
 using System.Text;
 using AwesomeAssertions;
 using BareWire.Abstractions;
-using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Topology;
 using BareWire.Abstractions.Transport;
 using BareWire.Transport.RabbitMQ;
@@ -32,8 +31,8 @@ public sealed class RabbitMqTransportAdapterTests(AspireFixture fixture)
     private static OutboundMessage MakeMessage(string routingKey = "test-lifecycle") =>
         new(
             routingKey: routingKey,
-            // An empty BW-Exchange explicitly targets the AMQP default exchange; the adapter fails fast
-            // when neither this header nor the DefaultExchange option resolves an exchange.
+            // An empty BW-Exchange explicitly targets the AMQP default exchange; the adapter rejects a
+            // message when neither this header nor the DefaultExchange option resolves an exchange.
             headers: new Dictionary<string, string> { ["BW-Exchange"] = "" },
             body: Encoding.UTF8.GetBytes("{\"ping\":true}"),
             contentType: "application/json");
@@ -127,7 +126,7 @@ public sealed class RabbitMqTransportAdapterTests(AspireFixture fixture)
     // ── SendBatchAsync — exchange resolution ──────────────────────────────────
 
     [Fact]
-    public async Task SendBatchAsync_WithoutExchangeHeaderAndDefaultExchange_ThrowsTransportException()
+    public async Task SendBatchAsync_WithoutExchangeHeaderAndDefaultExchange_ReportsTheMessageAsNotConfirmed()
     {
         // Arrange — no DefaultExchange option and no BW-Exchange header on the message
         using CancellationTokenSource cts = new(TimeSpan.FromSeconds(30));
@@ -140,11 +139,9 @@ public sealed class RabbitMqTransportAdapterTests(AspireFixture fixture)
             contentType: "application/json");
 
         // Act
-        Func<Task> act = async () => await adapter.SendBatchAsync([message], cts.Token);
+        IReadOnlyList<SendResult> results = await adapter.SendBatchAsync([message], cts.Token);
 
-        // Assert — the adapter fails fast with a configuration error wrapped in a transport exception
-        (await act.Should().ThrowAsync<BareWireTransportException>())
-            .WithInnerException<BareWireConfigurationException>()
-            .WithMessage("*No exchange resolved*");
+        // Assert — only the message is rejected; an exception would fail (and make the bus retry) the whole batch
+        results.Should().ContainSingle().Which.IsConfirmed.Should().BeFalse();
     }
 }
