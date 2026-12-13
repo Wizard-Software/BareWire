@@ -46,7 +46,15 @@ internal sealed partial class BareWireBus : IBus
 
     private readonly TimeSpan _publisherRetryInitialDelay;
     private readonly int _publisherMaxSendAttempts;
+
+    // Messages and body bytes accepted by ReserveByteBudgetAsync and not sent, discarded or rolled back yet. Changed
+    // together by AddPending and ReleasePending.
+    private int _pendingMessages;
     private long _pendingBytes;
+
+    // 1 once the 90% alert of that limit was logged, until the backlog falls below 80%.
+    private int _messageAlertRaised;
+    private int _byteAlertRaised;
 
     // Publishers that found the byte budget exhausted: counted from before their first wait until their message is in
     // the outgoing channel or in the blocked-writer queue, or until they give up. Read only by IsPublishIdle.
@@ -366,6 +374,8 @@ internal sealed partial class BareWireBus : IBus
             try
             {
                 _instrumentation.RecordPublishPending(rawEndpoint, +1);
+                CheckPublishHealthAlert();
+
                 write = WriteOutboundAsync(
                     _outgoingChannel.Writer, new OutgoingMessage(outbound), rawMessageType, cancellationToken);
             }
@@ -543,7 +553,7 @@ internal sealed partial class BareWireBus : IBus
                     // Pass a snapshot so the adapter sees a stable collection even after the batch is cleared.
                     OutboundMessage[] snapshot = TakeSnapshot(batch);
                     await SendBatchWithRetryAsync(adapter, snapshot, ct).ConfigureAwait(false);
-                    DecrementPendingBytes(batch);
+                    ReleaseSentBatch(batch);
                     batch.Clear();
                 }
                 finally
@@ -569,7 +579,7 @@ internal sealed partial class BareWireBus : IBus
                     try
                     {
                         await adapter.SendBatchAsync(drainSnapshot, drainToken).ConfigureAwait(false);
-                        DecrementPendingBytes(batch);
+                        ReleaseSentBatch(batch);
                     }
                     catch (Exception ex)
                     {
@@ -586,7 +596,7 @@ internal sealed partial class BareWireBus : IBus
                 try
                 {
                     await adapter.SendBatchAsync(finalSnapshot, drainToken).ConfigureAwait(false);
-                    DecrementPendingBytes(batch);
+                    ReleaseSentBatch(batch);
                 }
                 catch (Exception ex)
                 {
@@ -683,22 +693,25 @@ internal sealed partial class BareWireBus : IBus
             or ArgumentException
             or NotSupportedException;
 
+    // One log entry when a limit reaches 90%. The next one needs a drop below 80% first (see ReleasePending), so a
+    // backlog hovering at the threshold does not flood the log.
     private void CheckPublishHealthAlert()
     {
-        // Best-effort capacity read — TryPeekCount is not available on BoundedChannel,
-        // so we derive utilisation from the channel reader's Count property.
-        if (_outgoingChannel.Reader.CanCount)
-        {
-            int pending = _outgoingChannel.Reader.Count;
-            double utilization = (double)pending / _publishFlowControl.MaxPendingPublishes * 100.0;
-            if (utilization >= 90.0)
-                LogPublishBackpressureAlert(_logger, utilization, pending, _publishFlowControl.MaxPendingPublishes);
-        }
+        // Without the message being published now. Counts the batch being sent as well, like the byte counter.
+        int pending = Volatile.Read(ref _pendingMessages) - 1;
+        double utilization = (double)pending / _publishFlowControl.MaxPendingPublishes * 100.0;
+        if (TryRaiseAlert(ref _messageAlertRaised, utilization))
+            LogPublishBackpressureAlert(_logger, utilization, pending, _publishFlowControl.MaxPendingPublishes);
 
         long pendingBytes = Interlocked.Read(ref _pendingBytes);
         double bytesUtilization = (double)pendingBytes / _publishFlowControl.MaxPendingBytes * 100.0;
-        if (bytesUtilization >= 90.0)
+        if (TryRaiseAlert(ref _byteAlertRaised, bytesUtilization))
             LogPublishBackpressureByteAlert(_logger, bytesUtilization, pendingBytes, _publishFlowControl.MaxPendingBytes);
+
+        static bool TryRaiseAlert(ref int raised, double utilization) =>
+            utilization >= 90.0
+            && Volatile.Read(ref raised) == 0
+            && Interlocked.CompareExchange(ref raised, 1, 0) == 0;
     }
 
     // ── Byte-level tracking helpers ───────────────────────────────────────────
@@ -726,7 +739,7 @@ internal sealed partial class BareWireBus : IBus
         if (_publishFlowControl.FullMode != BoundedChannelFullMode.Wait
             || (!ByteBudgetClaimed && FitsByteBudget(bodyLength)))
         {
-            Interlocked.Add(ref _pendingBytes, bodyLength);
+            AddPending(bodyLength);
             return false;
         }
 
@@ -751,7 +764,7 @@ internal sealed partial class BareWireBus : IBus
                 woken = true;
             }
 
-            Interlocked.Add(ref _pendingBytes, bodyLength);
+            AddPending(bodyLength);
         }
         catch
         {
@@ -784,7 +797,7 @@ internal sealed partial class BareWireBus : IBus
             Interlocked.Decrement(ref _byteBudgetWaiterCount);
     }
 
-    private void DecrementPendingBytes(List<OutgoingMessage> batch)
+    private void ReleaseSentBatch(List<OutgoingMessage> batch)
     {
         long batchTotalBytes = 0L;
         foreach (OutgoingMessage outgoing in batch)
@@ -793,18 +806,38 @@ internal sealed partial class BareWireBus : IBus
             _instrumentation.RecordPublishPending(outgoing.MetricEndpoint, -1);
         }
 
-        Interlocked.Add(ref _pendingBytes, -batchTotalBytes);
+        ReleasePending(batch.Count, batchTotalBytes);
+    }
+
+    private void AddPending(long bodyLength)
+    {
+        Interlocked.Increment(ref _pendingMessages);
+        Interlocked.Add(ref _pendingBytes, bodyLength);
+    }
+
+    private void ReleasePending(int messages, long bytes)
+    {
+        int pending = Interlocked.Add(ref _pendingMessages, -messages);
+        long pendingBytes = Interlocked.Add(ref _pendingBytes, -bytes);
+
+        RearmAlert(ref _messageAlertRaised, pending, _publishFlowControl.MaxPendingPublishes);
+        RearmAlert(ref _byteAlertRaised, pendingBytes, _publishFlowControl.MaxPendingBytes);
 
         // Signal a waiter in ReserveByteBudgetAsync that space may be available.
         ReleaseByteSemaphore();
+
+        static void RearmAlert(ref int raised, double used, double limit)
+        {
+            if (Volatile.Read(ref raised) != 0 && used / limit < 0.8)
+                Volatile.Write(ref raised, 0);
+        }
     }
 
     // Runs synchronously inside some writer's TryWrite, only in the Drop modes. Reads the mode from
     // _outgoingFullMode, never from the mutable PublishFlowControlOptions. Bookkeeping first, instrumentation last.
     private void OnOutboundMessageDropped(OutgoingMessage dropped)
     {
-        Interlocked.Add(ref _pendingBytes, -dropped.Message.Body.Length);
-        ReleaseByteSemaphore();
+        ReleasePending(messages: 1, dropped.Message.Body.Length);
 
         if (_outgoingFullMode == BoundedChannelFullMode.DropWrite)
         {
@@ -857,8 +890,7 @@ internal sealed partial class BareWireBus : IBus
     // No RecordPublish and no RecordPublishRejected: nothing was published and nothing was discarded.
     private void RollbackRefusedWrite(OutgoingMessage outgoing)
     {
-        Interlocked.Add(ref _pendingBytes, -outgoing.Message.Body.Length);
-        ReleaseByteSemaphore();
+        ReleasePending(messages: 1, outgoing.Message.Body.Length);
 
         _instrumentation.RecordPublishPending(outgoing.MetricEndpoint, -1);
     }
@@ -1046,7 +1078,7 @@ internal sealed partial class BareWireBus : IBus
                 if (_bus._outboundInterceptor is { IsCapturing: true } && _bus.TryIntercept(outbound, typeof(T).Name))
                     return;
 
-                // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in DecrementPendingBytes.
+                // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in ReleaseSentBatch.
                 bool waited = await _bus.ReserveByteBudgetAsync(outbound.Body.Length, cancellationToken)
                     .ConfigureAwait(false);
                 OutgoingMessage outgoing = new(outbound, isResponse);
@@ -1146,7 +1178,7 @@ internal sealed partial class BareWireBus : IBus
                 if (_bus._outboundInterceptor is { IsCapturing: true } && _bus.TryInterceptRaw(outbound, "raw"))
                     return;
 
-                // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in DecrementPendingBytes.
+                // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in ReleaseSentBatch.
                 bool waited = await _bus.ReserveByteBudgetAsync(outbound.Body.Length, cancellationToken)
                     .ConfigureAwait(false);
                 OutgoingMessage outgoing = new(outbound, isResponse);

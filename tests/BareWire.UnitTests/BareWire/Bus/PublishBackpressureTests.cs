@@ -176,6 +176,78 @@ public sealed class PublishBackpressureTests
         await bus.DisposeAsync();
     }
 
+    public static MatrixTheoryData<string, bool> PathAndLimit =>
+        new(["Publish", "PublishRaw", "SendRaw", "Send"], [false, true]);
+
+    [Theory]
+    [MemberData(nameof(PathAndLimit))]
+    public async Task WritePath_AboveHealthThreshold_LogsTheAlertOncePerCrossing(string path, bool byteLimit)
+    {
+        // Every path writes 3 bytes, so both limits hold 10 messages.
+        TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool hold = false;
+        CapturingLogger logger = new();
+        var (bus, adapter) = CreateBus(
+            maxPendingPublishes: byteLimit ? 1_000 : 10,
+            maxPendingBytes: byteLimit ? 30 : 1_000,
+            fullMode: BoundedChannelFullMode.Wait,
+            logger: logger,
+            payloadBytes: 3);
+        adapter.SendBatchAsync(Arg.Any<IReadOnlyList<OutboundMessage>>(), Arg.Any<CancellationToken>())
+            .Returns(async _ =>
+            {
+                if (Volatile.Read(ref hold))
+                    await gate.Task;
+                return (IReadOnlyList<SendResult>)[];
+            });
+
+        Task[] first = [.. Enumerable.Range(0, 12).Select(_ => WriteOnceAsync(bus, path))]; // loop not started
+        int afterTheFirstCrossing = logger.Warnings;
+
+        bus.StartPublishing();
+        await Task.WhenAll(first).WaitAsync(s_limit, TestContext.Current.CancellationToken);
+        await WaitUntilAsync(() => bus.PendingBytes == 0, s_limit);
+        int afterTheBacklogWasSent = logger.Warnings;
+
+        Volatile.Write(ref hold, true);
+        Task[] second = [.. Enumerable.Range(0, 12).Select(_ => WriteOnceAsync(bus, path))];
+        int afterTheSecondCrossing = logger.Warnings;
+        gate.SetResult();
+        await Task.WhenAll(second).WaitAsync(s_limit, TestContext.Current.CancellationToken);
+        await bus.DisposeAsync();
+
+        afterTheFirstCrossing.Should().Be(1);
+        afterTheBacklogWasSent.Should().Be(1);
+        afterTheSecondCrossing.Should().Be(2);
+    }
+
+    [Theory]
+    [InlineData(85, 10, 1)]
+    [InlineData(80, 15, 1)] // the alert is armed again below 80%, so a backlog hovering at 90% does not flood the log
+    [InlineData(75, 20, 2)]
+    public async Task PublishRawAsync_BacklogFallsAndCrossesTheThresholdAgain_LogsOnlyAfterAClearDrop(
+        int steadyBytes, int extraBytes, int expectedAlerts)
+    {
+        CapturingLogger logger = new();
+        var (bus, _) = CreateBus(maxPendingPublishes: 1, maxPendingBytes: 100,
+            fullMode: BoundedChannelFullMode.Wait, logger: logger);
+        await PublishBytesAsync(bus, steadyBytes); // loop never started: stays pending
+
+        for (int crossing = 0; crossing < 2; crossing++)
+        {
+            using CancellationTokenSource cts = new();
+            Task extra = bus.PublishRawAsync(new byte[extraBytes], "application/octet-stream", cts.Token);
+            bus.PendingBytes.Should().Be(95);
+            await cts.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => extra);
+            bus.PendingBytes.Should().Be(steadyBytes);
+        }
+
+        // Only the byte alert counts here: the blocked writer also crosses the limit of one pending message.
+        logger.ByteAlerts.Should().Be(expectedAlerts);
+        await bus.DisposeAsync();
+    }
+
     private sealed class PublishCounters
     {
         public int PendingSum;
@@ -1368,7 +1440,15 @@ public sealed class PublishBackpressureTests
 
     private sealed class CapturingLogger : ILogger<BareWireBus>
     {
-        public bool WarningLogged { get; private set; }
+        private int _warnings;
+        private int _byteAlerts;
+
+        public bool WarningLogged => Warnings > 0;
+
+        public int Warnings => Volatile.Read(ref _warnings);
+
+        public int ByteAlerts => Volatile.Read(ref _byteAlerts);
+
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) => true;
 
@@ -1376,8 +1456,12 @@ public sealed class PublishBackpressureTests
             LogLevel logLevel, EventId eventId, TState state,
             Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            if (logLevel == LogLevel.Warning)
-                WarningLogged = true;
+            if (logLevel != LogLevel.Warning)
+                return;
+
+            Interlocked.Increment(ref _warnings);
+            if (formatter(state, exception).Contains("byte", StringComparison.Ordinal))
+                Interlocked.Increment(ref _byteAlerts);
         }
     }
 }
