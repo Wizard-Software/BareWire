@@ -23,7 +23,7 @@ namespace BareWire.Transport.RabbitMQ;
 /// </summary>
 /// <remarks>
 /// ADR-004: pending requests are bounded by <see cref="DefaultMaxPendingRequests"/>. When the limit
-/// is reached <see cref="GetResponseAsync{TResponse}"/> throws <see cref="BareWireTransportException"/>.
+/// is reached <c>GetResponseAsync</c> throws <see cref="BareWireTransportException"/>.
 /// </remarks>
 internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<TRequest>, IAsyncDisposable
     where TRequest : class
@@ -56,6 +56,7 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
 
     // ADR-004: bounded — limits concurrent in-flight requests.
     private readonly SemaphoreSlim _pendingGate;
+    private readonly int _maxPending;
 
     // Keyed by Guid requestId for clean Guid-based correlation (avoids string allocation per lookup).
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<InboundMessage>> _pending = new();
@@ -65,8 +66,8 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
     private bool _initialized;
     private bool _disposed;
 
-    // D4/PERF-1: computed once per client instance in InitializeAsync — timeout is constant
-    // per client, so _expirationMillis never allocates on the hot request path.
+    // D4/PERF-1: the expiration for the default timeout, computed once per client instance in InitializeAsync, so a
+    // request without its own timeout does not allocate the string.
     private string? _expirationMillis;
 
     // Addresses computed once from the connection data + server-assigned queue name.
@@ -114,6 +115,7 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
         _connectionUri = connectionUri;
         _vhost = vhost;
         _strict = strict;
+        _maxPending = maxPendingRequests;
         _pendingGate = new SemaphoreSlim(maxPendingRequests, maxPendingRequests);
         _headerMapper = headerMapper ?? new RabbitMqHeaderMapper();
         _instrumentation = instrumentation;
@@ -130,7 +132,7 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
 
     /// <summary>
     /// Initializes the dedicated response channel and declares the exclusive auto-delete queue.
-    /// Must be called once before the first <see cref="GetResponseAsync{TResponse}"/>.
+    /// Must be called once before the first <c>GetResponseAsync</c>.
     /// </summary>
     internal async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
@@ -169,9 +171,9 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
 
         _responseQueueName = queueOk.QueueName;
 
-        // D4/PERF-1: hoist AMQP expiration string — timeout is constant per client, so compute
-        // once here instead of allocating a new string for every request in SerializeAndPublishAsync.
-        _expirationMillis = ((long)_timeout.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
+        // D4/PERF-1: hoist the AMQP expiration string of the default timeout — compute it once here instead of
+        // allocating a new string for every request that uses the default.
+        _expirationMillis = FormatExpiration(_timeout);
 
         // Build endpoint addresses once from the connection data.
         // These are constant per client instance and are passed into every request envelope.
@@ -220,9 +222,27 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
     }
 
     /// <inheritdoc/>
-    public async Task<Response<TResponse>> GetResponseAsync<TResponse>(
+    public Task<Response<TResponse>> GetResponseAsync<TResponse>(
         TRequest request,
         CancellationToken cancellationToken = default)
+        where TResponse : class
+        => GetResponseCoreAsync<TResponse>(request, _timeout, cancellationToken);
+
+    /// <inheritdoc/>
+    public Task<Response<TResponse>> GetResponseAsync<TResponse>(
+        TRequest request,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+        where TResponse : class
+    {
+        RequestTimeoutGuard.ThrowIfInvalid(timeout);
+        return GetResponseCoreAsync<TResponse>(request, timeout, cancellationToken);
+    }
+
+    private async Task<Response<TResponse>> GetResponseCoreAsync<TResponse>(
+        TRequest request,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
         where TResponse : class
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -242,7 +262,7 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
         if (!acquired)
         {
             throw new BareWireTransportException(
-                message: $"Request limit exceeded. No more than {_pendingGate.CurrentCount} " +
+                message: $"Request limit exceeded. No more than {_maxPending} " +
                          "pending requests are allowed at a time. " +
                          "Consider increasing MaxPendingRequests or reducing request rate.",
                 transportName: TransportName,
@@ -257,56 +277,64 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
 
         _pending[requestId] = tcs;
 
+        // Completes, without ever failing, when the publish channel of this request is gone.
+        Task channelReleased = Task.CompletedTask;
+
+        // One deadline for the whole request: opening the channel, the publisher confirm, closing the channel and
+        // the wait for the response.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
         try
         {
+            deadline.CancelAfter(timeout);
+
             // Create a short-lived publish channel with publisher confirms.
-            IChannel publishChannel = await _connection.CreateChannelAsync(
+            Task<IChannel> opening = _connection.CreateChannelAsync(
                 new CreateChannelOptions(
                     publisherConfirmationsEnabled: true,
                     publisherConfirmationTrackingEnabled: true),
-                cancellationToken).ConfigureAwait(false);
+                deadline.Token);
+
+            IChannel publishChannel;
+            try
+            {
+                // RabbitMQ.Client keeps waiting for the broker's answer (up to its ContinuationTimeout) after the
+                // token is cancelled, hence the separate WaitAsync.
+                publishChannel = await opening.WaitAsync(deadline.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                channelReleased = ReleaseLateChannelAsync(opening);
+                throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                // Nobody cancelled: this is how RabbitMQ.Client reports its own ContinuationTimeout.
+                throw new BareWireTransportException(
+                    message: "The broker did not open a channel for the request in time. " +
+                             "It may be blocking the connection because of a memory or disk alarm.",
+                    transportName: TransportName,
+                    endpointAddress: null,
+                    innerException: ex);
+            }
 
             try
             {
                 // ADR-003: serialize and publish in a single scope — pooled buffer stays alive
                 // through the await, then returns to ArrayPool. Zero heap allocation.
-                await SerializeAndPublishAsync(request, publishChannel, requestId, cancellationToken)
+                await SerializeAndPublishAsync(request, publishChannel, requestId, timeout, deadline.Token)
                     .ConfigureAwait(false);
             }
             finally
             {
-                try
-                {
-                    await publishChannel.CloseAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    LogPublishChannelCloseError(ex);
-                }
-
-                await publishChannel.DisposeAsync().ConfigureAwait(false);
+                // Closing ignores the token as well, so past the deadline it goes on in the background. A failed
+                // publish must stay the reported error, hence no throw from here.
+                channelReleased = ReleasePublishChannelAsync(publishChannel);
+                await channelReleased.WaitAsync(deadline.Token)
+                    .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
 
-            // Await response with combined timeout + caller cancellation.
-            using var timeoutCts = new CancellationTokenSource(_timeout);
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken, timeoutCts.Token);
-
-            InboundMessage responseMessage;
-            try
-            {
-                responseMessage = await tcs.Task
-                    .WaitAsync(linkedCts.Token)
-                    .ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
-            {
-                throw new RequestTimeoutException(
-                    requestType: typeof(TRequest),
-                    timeout: _timeout,
-                    destinationAddress: null,
-                    transportName: TransportName);
-            }
+            InboundMessage responseMessage = await tcs.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
 
             // Deserialize the response body using the deserializer that matches the response's
             // content-type header — honouring content-type-routed deserializers such as the
@@ -323,12 +351,87 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
                 Headers: responseMessage.Headers,
                 Message: deserialized);
         }
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+        {
+            // Report the caller's token, not the internal one.
+            throw new OperationCanceledException(ex.Message, ex, cancellationToken);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            throw new RequestTimeoutException(
+                requestType: typeof(TRequest),
+                timeout: timeout,
+                destinationAddress: null,
+                transportName: TransportName);
+        }
         finally
         {
             _pending.TryRemove(requestId, out _);
-            _pendingGate.Release();
+            ReleasePendingSlot(channelReleased);
         }
     }
+
+    // ADR-004: the slot is held until the channel is gone, so requests that time out against a silent broker cannot
+    // pile up more channels than the pending limit.
+    private void ReleasePendingSlot(Task channelReleased)
+    {
+        if (channelReleased.IsCompleted)
+        {
+            _pendingGate.Release();
+            return;
+        }
+
+        _ = channelReleased.ContinueWith(
+            static (_, gate) => ((SemaphoreSlim)gate!).Release(),
+            _pendingGate,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    // Releases a channel whose open outlived its request. Never throws.
+    private async Task ReleaseLateChannelAsync(Task<IChannel> opening)
+    {
+        IChannel channel;
+        try
+        {
+            channel = await opening.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // The request has already been reported as timed out or cancelled.
+            LogLateChannelOpenFailed(ex);
+            return;
+        }
+
+        await ReleasePublishChannelAsync(channel).ConfigureAwait(false);
+    }
+
+    // Closes and disposes a publish channel. Never throws.
+    private async Task ReleasePublishChannelAsync(IChannel publishChannel)
+    {
+        try
+        {
+            await publishChannel.CloseAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            LogPublishChannelCloseError(ex);
+        }
+
+        try
+        {
+            await publishChannel.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            LogPublishChannelCloseError(ex);
+        }
+    }
+
+    // Rounded up: a part of a millisecond would become "0", which makes the broker drop the request at once.
+    private static string FormatExpiration(TimeSpan timeout) =>
+        ((long)Math.Ceiling(timeout.TotalMilliseconds)).ToString(CultureInfo.InvariantCulture);
 
     /// <inheritdoc/>
     public async ValueTask DisposeAsync()
@@ -363,7 +466,8 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
             _responseChannel = null;
         }
 
-        _pendingGate.Dispose();
+        // _pendingGate is intentionally NOT disposed: requests still ending, and channels still closing in the
+        // background, call Release() later.
     }
 
     /// <summary>
@@ -483,7 +587,7 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
 
     /// <summary>
     /// Seeds a pending entry directly into <c>_pending</c> for unit tests that need to exercise
-    /// correlation logic without a running broker or a full <see cref="GetResponseAsync{TResponse}"/>
+    /// correlation logic without a running broker or a full <c>GetResponseAsync</c>
     /// call. Must only be called from test code (internal visibility via <c>InternalsVisibleTo</c>).
     /// </summary>
     internal void SeedPendingForTest(Guid requestId, TaskCompletionSource<InboundMessage> tcs)
@@ -543,6 +647,7 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
         TRequest request,
         IChannel publishChannel,
         Guid requestId,
+        TimeSpan timeout,
         CancellationToken cancellationToken)
     {
         byte[] rentedBuffer;
@@ -550,8 +655,8 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
 
         using (var writer = new SimplePooledWriter(initialCapacity: 4096))
         {
-            // Build per-request envelope context. Addresses and _expirationMillis are already cached
-            // in InitializeAsync; only ExpirationTime varies per request (absolute deadline).
+            // Build per-request envelope context. Addresses are already cached in InitializeAsync; only
+            // ExpirationTime varies per request (absolute deadline).
             if (_serializer is IRequestEnvelopeSerializer envSerializer)
             {
                 var ctx = new RequestEnvelopeContext(
@@ -560,7 +665,7 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
                     FaultAddress: _responseAddress,  // faults come back to the response queue
                     RequestId: requestId,
                     CorrelationId: requestId,         // same Guid for both — BareWire↔BareWire echoes CorrelationId
-                    ExpirationTime: DateTimeOffset.UtcNow + _timeout);
+                    ExpirationTime: DateTimeOffset.UtcNow + timeout);
 
                 envSerializer.Serialize(request, in ctx, writer);
             }
@@ -587,8 +692,8 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
                 CorrelationId = requestId.ToString(),
                 ReplyTo = _responseQueueName,
                 ContentType = _serializer.ContentType,
-                // D4/PERF-1: _expirationMillis computed once in InitializeAsync — no alloc per request.
-                Expiration = _expirationMillis,
+                // D4/PERF-1: no allocation for the default timeout, see _expirationMillis.
+                Expiration = timeout == _timeout ? _expirationMillis : FormatExpiration(timeout),
             };
 
             // Trace headers exist only for a traced request; an untraced request leaves props.Headers null.
@@ -682,6 +787,10 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Exception while closing request client publish channel.")]
     private partial void LogPublishChannelCloseError(Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Debug,
+        Message = "Opening the publish channel of a request that had already timed out or been cancelled failed.")]
+    private partial void LogLateChannelOpenFailed(Exception ex);
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Exception while closing request client response channel during dispose.")]
