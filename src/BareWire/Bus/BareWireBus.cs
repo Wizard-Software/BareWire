@@ -37,7 +37,13 @@ internal sealed partial class BareWireBus : IBus
     private readonly ConcurrentDictionary<Uri, ISendEndpoint> _sendEndpoints = new();
     private readonly Channel<OutgoingMessage> _outgoingChannel;
     private readonly CancellationTokenSource _publishCts = new();
+
+    // Signals that bytes of the budget were freed: the first one to any waiting publisher, the second one to the
+    // publisher that has claimed the budget. See ReserveByteBudgetAsync.
     private readonly SemaphoreSlim _bytesSemaphore = new(0, 1);
+    private readonly SemaphoreSlim _claimantSemaphore = new(0, 1);
+    private int _byteBudgetClaimed;
+
     private readonly TimeSpan _publisherRetryInitialDelay;
     private readonly int _publisherMaxSendAttempts;
     private long _pendingBytes;
@@ -55,7 +61,7 @@ internal sealed partial class BareWireBus : IBus
     private readonly BoundedChannelFullMode _outgoingFullMode;
 
     private Task _publisherTask = Task.CompletedTask;
-    // Also closes admission: once set, WaitForByteBudgetAsync lets its waiters through to the completed channel.
+    // Also closes admission: once set, ReserveByteBudgetAsync lets its waiters through to the completed channel.
     private volatile bool _disposed;
 
     // Set to 1 from just before the first TryRead of a batch until that batch has been sent (or
@@ -211,6 +217,9 @@ internal sealed partial class BareWireBus : IBus
     /// <summary>Gets whether the bus is closed: every publish fails from now on.</summary>
     internal bool IsClosed => _disposed;
 
+    /// <summary>Gets whether a waiting publisher has claimed the byte budget, so nobody else is admitted.</summary>
+    internal bool ByteBudgetClaimed => Volatile.Read(ref _byteBudgetClaimed) != 0;
+
     /// <summary>Test-only read of the body bytes currently counted against <c>MaxPendingBytes</c>.</summary>
     internal long PendingBytes => Interlocked.Read(ref _pendingBytes);
 
@@ -292,12 +301,10 @@ internal sealed partial class BareWireBus : IBus
             if (_outboundInterceptor is { IsCapturing: true } && TryIntercept(outbound, messageType))
                 return;
 
-            bool waited = await WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
+            bool waited = await ReserveByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
             ValueTask<bool> write;
             try
             {
-                Interlocked.Add(ref _pendingBytes, outbound.Body.Length);
-
                 _instrumentation.RecordPublishPending(routingKey, +1);
                 CheckPublishHealthAlert();
 
@@ -354,12 +361,10 @@ internal sealed partial class BareWireBus : IBus
             if (_outboundInterceptor is { IsCapturing: true } && TryInterceptRaw(outbound, rawMessageType))
                 return;
 
-            bool waited = await WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
+            bool waited = await ReserveByteBudgetAsync(outbound.Body.Length, cancellationToken).ConfigureAwait(false);
             ValueTask<bool> write;
             try
             {
-                Interlocked.Add(ref _pendingBytes, outbound.Body.Length);
-
                 _instrumentation.RecordPublishPending(rawEndpoint, +1);
                 write = WriteOutboundAsync(
                     _outgoingChannel.Writer, new OutgoingMessage(outbound), rawMessageType, cancellationToken);
@@ -468,7 +473,7 @@ internal sealed partial class BareWireBus : IBus
 
     public async ValueTask DisposeAsync()
     {
-        // Full fence: pairs with the _disposed check after a wake-up in WaitForByteBudgetAsync.
+        // Full fence: pairs with the _disposed check before each wait in ReserveByteBudgetAsync.
         if (Interlocked.Exchange(ref _disposed, true))
             return;
 
@@ -493,8 +498,8 @@ internal sealed partial class BareWireBus : IBus
             LogPublisherLoopError(_logger, ex);
         }
 
-        // _bytesSemaphore is not disposed: publishers still waking up in WaitForByteBudgetAsync would get an
-        // ObjectDisposedException. It holds no unmanaged resource (AvailableWaitHandle is never used).
+        // The byte budget semaphores are not disposed: publishers still waking up in ReserveByteBudgetAsync would get
+        // an ObjectDisposedException. They hold no unmanaged resource (AvailableWaitHandle is never used).
         _publishCts.Dispose();
     }
 
@@ -699,44 +704,68 @@ internal sealed partial class BareWireBus : IBus
     // ── Byte-level tracking helpers ───────────────────────────────────────────
 
     /// <summary>
-    /// Waits asynchronously until the byte budget allows the given payload length.
-    /// Only applies backpressure when <see cref="BoundedChannelFullMode.Wait"/> is configured.
-    /// Uses a semaphore as a signal — released by the publisher loop after each batch is sent.
+    /// Waits asynchronously until the byte budget allows the given payload length, then reserves the bytes.
+    /// Only waits when <see cref="BoundedChannelFullMode.Wait"/> is configured.
+    /// </summary>
+    /// <remarks>
+    /// Freed bytes wake one waiting publisher. Once admitted it wakes the next one while the budget has room, so one
+    /// sent batch admits everybody who fits. New publishers may overtake the waiting ones, which is faster, but a
+    /// steady flow of small messages could then keep a large one out forever. A publisher that was woken and still
+    /// does not fit therefore claims the budget: nobody else is admitted until it has passed or given up.
     /// The budget is a soft limit. A message larger than the whole budget passes once nothing else is pending,
     /// otherwise it would wait forever. The check and the reservation are separate steps, so publishers that check
     /// at the same moment can pass together.
-    /// </summary>
+    /// </remarks>
     /// <returns>
     /// <see langword="true"/> when the publisher had to wait and is still counted in
     /// <see cref="_byteBudgetWaiterCount"/>: the caller writes the message, then calls
     /// <see cref="LeaveByteBudgetWait"/>.
     /// </returns>
-    private async ValueTask<bool> WaitForByteBudgetAsync(long bodyLength, CancellationToken cancellationToken)
+    private async ValueTask<bool> ReserveByteBudgetAsync(long bodyLength, CancellationToken cancellationToken)
     {
-        if (_publishFlowControl.FullMode != BoundedChannelFullMode.Wait || FitsByteBudget(bodyLength))
+        if (_publishFlowControl.FullMode != BoundedChannelFullMode.Wait
+            || (!ByteBudgetClaimed && FitsByteBudget(bodyLength)))
+        {
+            Interlocked.Add(ref _pendingBytes, bodyLength);
             return false;
+        }
 
         Interlocked.Increment(ref _byteBudgetWaiterCount);
+        bool woken = false;
+        bool claimed = false;
         try
         {
-            while (!FitsByteBudget(bodyLength))
+            // Once the bus is closing nobody waits: the write fails on the completed channel, and its rollback wakes
+            // the next publisher.
+            while (!_disposed && !((claimed || !ByteBudgetClaimed) && FitsByteBudget(bodyLength)))
             {
-                await _bytesSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-
-                if (_disposed)
+                if (woken && !claimed && Interlocked.CompareExchange(ref _byteBudgetClaimed, 1, 0) == 0)
                 {
-                    // The bus is closing: stop waiting and pass the signal on to the next waiter. The write then
-                    // fails on the completed channel and rolls back like any other late write.
-                    ReleaseByteSemaphore();
-                    break;
+                    // Bytes freed before the claim were signalled to the others, so look again before waiting.
+                    claimed = true;
+                    continue;
                 }
+
+                await (claimed ? _claimantSemaphore : _bytesSemaphore).WaitAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                woken = true;
             }
+
+            Interlocked.Add(ref _pendingBytes, bodyLength);
         }
         catch
         {
             // Cancelled: the publisher gives up and its message is never written.
             Interlocked.Decrement(ref _byteBudgetWaiterCount);
             throw;
+        }
+        finally
+        {
+            if (claimed)
+                Interlocked.Exchange(ref _byteBudgetClaimed, 0);
+
+            if (Interlocked.Read(ref _pendingBytes) < _publishFlowControl.MaxPendingBytes)
+                ReleaseByteSemaphore();
         }
 
         return true;
@@ -766,7 +795,7 @@ internal sealed partial class BareWireBus : IBus
 
         Interlocked.Add(ref _pendingBytes, -batchTotalBytes);
 
-        // Signal any waiters in WaitForByteBudgetAsync that space may be available.
+        // Signal a waiter in ReserveByteBudgetAsync that space may be available.
         ReleaseByteSemaphore();
     }
 
@@ -848,10 +877,15 @@ internal sealed partial class BareWireBus : IBus
 
     private void ReleaseByteSemaphore()
     {
+        // Full fence: pairs with the claim in ReserveByteBudgetAsync. Either the bytes freed before this call are seen
+        // by the claimant, or the claim is seen here.
+        bool claimed = Interlocked.CompareExchange(ref _byteBudgetClaimed, 0, 0) != 0;
+        SemaphoreSlim semaphore = claimed ? _claimantSemaphore : _bytesSemaphore;
+
         try
         {
-            if (_bytesSemaphore.CurrentCount == 0)
-                _bytesSemaphore.Release();
+            if (semaphore.CurrentCount == 0)
+                semaphore.Release();
         }
         catch (SemaphoreFullException)
         {
@@ -1013,14 +1047,12 @@ internal sealed partial class BareWireBus : IBus
                     return;
 
                 // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in DecrementPendingBytes.
-                bool waited = await _bus.WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken)
+                bool waited = await _bus.ReserveByteBudgetAsync(outbound.Body.Length, cancellationToken)
                     .ConfigureAwait(false);
                 OutgoingMessage outgoing = new(outbound, isResponse);
                 ValueTask<bool> write;
                 try
                 {
-                    Interlocked.Add(ref _bus._pendingBytes, outbound.Body.Length);
-
                     _bus._instrumentation.RecordPublishPending(outgoing.MetricEndpoint, +1);
                     _bus.CheckPublishHealthAlert();
 
@@ -1115,14 +1147,12 @@ internal sealed partial class BareWireBus : IBus
                     return;
 
                 // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in DecrementPendingBytes.
-                bool waited = await _bus.WaitForByteBudgetAsync(outbound.Body.Length, cancellationToken)
+                bool waited = await _bus.ReserveByteBudgetAsync(outbound.Body.Length, cancellationToken)
                     .ConfigureAwait(false);
                 OutgoingMessage outgoing = new(outbound, isResponse);
                 ValueTask<bool> write;
                 try
                 {
-                    Interlocked.Add(ref _bus._pendingBytes, outbound.Body.Length);
-
                     _bus._instrumentation.RecordPublishPending(outgoing.MetricEndpoint, +1);
                     _bus.CheckPublishHealthAlert();
 

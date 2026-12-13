@@ -692,6 +692,155 @@ public sealed class PublishBackpressureTests
         SentCount(adapter).Should().Be(3);
     }
 
+    [Fact]
+    public async Task PublishRawAsync_BudgetFreedForAllWaiters_AdmitsThemAllAfterOneBatch()
+    {
+        TaskCompletionSource secondBatch = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int batches = 0;
+        RecordingTransportAdapter transport = new()
+        {
+            OnSend = _ => Interlocked.Increment(ref batches) == 1 ? Task.CompletedTask : secondBatch.Task,
+        };
+        var (bus, _) = CreateBus(maxPendingBytes: 20, fullMode: BoundedChannelFullMode.Wait, transport: transport);
+        await PublishBytesAsync(bus, 20); // loop not started: uses the whole budget
+        Task[] waiting = [.. Enumerable.Range(0, 5).Select(_ => PublishBytesAsync(bus, 4))];
+        waiting.Should().OnlyContain(static t => !t.IsCompleted, "the byte budget is exhausted");
+
+        bus.StartPublishing();
+        Task admitted = Task.WhenAll(waiting);
+        await Task.WhenAny(admitted, Task.Delay(s_limit, TestContext.Current.CancellationToken));
+        int admittedAfterOneBatch = waiting.Count(static t => t.IsCompletedSuccessfully);
+
+        secondBatch.SetResult();
+        await admitted.WaitAsync(s_limit, TestContext.Current.CancellationToken);
+        await bus.DisposeAsync();
+        admittedAfterOneBatch.Should().Be(5, "the first batch freed enough bytes for all of them");
+        bus.PendingBytes.Should().Be(0);
+    }
+
+    // One publisher waits for the budget and did not fit when bytes were freed. Loop not started, channel capacity 1:
+    // 6 bytes are in the channel, 4 bytes are freed by cancelling a publisher blocked on the full channel.
+    private static async Task<Task> ClaimByteBudgetAsync(BareWireBus bus, int size, CancellationToken cancellationToken)
+    {
+        await PublishBytesAsync(bus, 6);
+        using CancellationTokenSource blocked = new();
+        Task refused = bus.PublishRawAsync(new byte[4], "application/octet-stream", blocked.Token);
+        Task claimant = bus.PublishRawAsync(new byte[size], "application/octet-stream", cancellationToken);
+        bus.PendingBytes.Should().Be(10, "the budget is used up");
+        await blocked.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => refused);
+        return claimant;
+    }
+
+    [Theory]
+    [InlineData(8)] // fits the budget on its own
+    [InlineData(11)] // larger than the whole budget
+    public async Task PublishRawAsync_WokenPublisherDoesNotFit_SmallerOnesWaitUntilItHasPassed(int size)
+    {
+        ConcurrentQueue<int> sentSizes = new();
+        var (bus, adapter) = CreateBus(
+            maxPendingPublishes: 1, maxPendingBytes: 10, fullMode: BoundedChannelFullMode.Wait);
+        adapter.SendBatchAsync(Arg.Any<IReadOnlyList<OutboundMessage>>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                foreach (OutboundMessage m in ci.ArgAt<IReadOnlyList<OutboundMessage>>(0))
+                    sentSizes.Enqueue(m.Body.Length);
+                return Task.FromResult<IReadOnlyList<SendResult>>([]);
+            });
+        Task large = await ClaimByteBudgetAsync(bus, size, CancellationToken.None);
+        await WaitUntilAsync(() => bus.ByteBudgetClaimed, s_limit);
+
+        Task[] small = [.. Enumerable.Range(0, 4).Select(_ => PublishBytesAsync(bus, 1))];
+        bus.PendingBytes.Should().Be(6, "the small messages fit, but a steady flow of them would starve the large one");
+
+        bus.StartPublishing();
+        await Task.WhenAll([large, .. small]).WaitAsync(s_limit, TestContext.Current.CancellationToken);
+        await bus.DisposeAsync();
+        sentSizes.Take(2).Should().Equal(6, size);
+        sentSizes.Should().HaveCount(6);
+        bus.PendingBytes.Should().Be(0);
+        bus.ByteBudgetClaimed.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_PublisherWithTheClaimIsCancelled_TheOthersAreAdmittedWithoutAnotherBatch()
+    {
+        var (bus, _) = CreateBus(maxPendingPublishes: 1, maxPendingBytes: 10, fullMode: BoundedChannelFullMode.Wait);
+        using CancellationTokenSource cts = new();
+        Task claimant = await ClaimByteBudgetAsync(bus, 8, cts.Token);
+        await WaitUntilAsync(() => bus.ByteBudgetClaimed, s_limit);
+        Task[] small = [.. Enumerable.Range(0, 4).Select(_ => PublishBytesAsync(bus, 1))];
+        bus.PendingBytes.Should().Be(6);
+
+        await cts.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => claimant);
+        await WaitUntilAsync(() => bus.PendingBytes == 10, s_limit); // loop never started: no batch frees any bytes
+        bus.PendingBytes.Should().Be(10);
+        bus.ByteBudgetClaimed.Should().BeFalse();
+        await bus.DisposeAsync();
+        await Assert.ThrowsAsync<ChannelClosedException>(() => Task.WhenAll(small).WaitAsync(s_limit));
+        bus.PendingBytes.Should().Be(6, "only the message that entered the channel is still counted");
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhileTheByteBudgetIsClaimed_ReleasesEveryWaitingPublisher()
+    {
+        var (bus, _) = CreateBus(maxPendingPublishes: 1, maxPendingBytes: 10, fullMode: BoundedChannelFullMode.Wait);
+        List<Task> waiting = [await ClaimByteBudgetAsync(bus, 8, CancellationToken.None)];
+        await WaitUntilAsync(() => bus.ByteBudgetClaimed, s_limit);
+        waiting.AddRange(Enumerable.Range(0, 20).Select(_ => PublishBytesAsync(bus, 1)));
+
+        await bus.DisposeAsync();
+
+        await Task.WhenAny(Task.WhenAll(waiting), Task.Delay(s_limit, TestContext.Current.CancellationToken));
+        waiting.Select(static t => t.Exception?.InnerException).Should().AllBeOfType<ChannelClosedException>();
+        bus.PendingBytes.Should().Be(6);
+        bus.ByteBudgetClaimed.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public async Task PublishRawAsync_MixedSizesWithCancellationsOnATightBudget_NobodyIsLeftWaiting(int seed)
+    {
+        RecordingTransportAdapter transport = new() { OnSend = static async _ => await Task.Yield() };
+        PublishCounters counters = new();
+        var (bus, _) = CreateBus(maxPendingPublishes: 4, maxPendingBytes: 20, fullMode: BoundedChannelFullMode.Wait,
+            instrumentation: CreateRecordingInstrumentation(counters), transport: transport);
+        bus.StartPublishing();
+
+        Task[] publishers = [.. Enumerable.Range(0, 32).Select(p => Task.Run(async () =>
+        {
+            Random random = new((seed * 1_000) + p);
+            for (int i = 0; i < 300; i++)
+            {
+                using CancellationTokenSource cts = new();
+                Task publish = bus.PublishRawAsync(
+                    new byte[random.Next(4, 26)], "application/octet-stream", cts.Token);
+                if (random.Next(4) == 0)
+                    await cts.CancelAsync();
+                try
+                {
+                    await publish;
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+        }, TestContext.Current.CancellationToken))];
+
+        await Task.WhenAll(publishers).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        await WaitUntilAsync(() => bus.IsPublishIdle && bus.PendingBytes == 0, s_limit);
+        bus.IsPublishIdle.Should().BeTrue();
+        bus.PendingBytes.Should().Be(0);
+        Volatile.Read(ref counters.PendingSum).Should().Be(0);
+        bus.ByteBudgetClaimed.Should().BeFalse();
+        await bus.DisposeAsync();
+    }
+
     [Theory]
     [InlineData(0, 1, "MaxPendingPublishes")]
     [InlineData(-1, 1, "MaxPendingPublishes")]
