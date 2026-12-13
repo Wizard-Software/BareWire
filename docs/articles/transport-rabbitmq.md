@@ -265,10 +265,34 @@ send path.
 `SendResult` — chiefly the [transactional outbox](outbox.md) dispatcher, which treats
 `IsConfirmed == false` as non-delivery and retries (the row stays claimed instead of being marked
 delivered). The direct `IBus.PublishAsync` / `ISendEndpoint.SendAsync` path is **fire-and-forget**:
-the caller never receives a `SendResult`, and the background publisher does not redeliver on a
-negative confirm. On that path guaranteed routing turns a *silent* drop into an *observable* one (the
-warning log) but does not by itself make direct publishing at-least-once. For at-least-once delivery
-against topology drift, publish through the outbox with this option enabled.
+the caller never receives a `SendResult`, and the background publisher does not send an unroutable
+message again. On that path guaranteed routing turns a *silent* drop into an *observable* one (the logs
+and the `barewire.publish.rejected` counter) but does not by itself make direct publishing at-least-once.
+For at-least-once delivery against topology drift, publish through the outbox with this option enabled.
+
+## Broker nacks
+
+The broker can refuse a message with a nack, for example when a queue with `x-overflow: reject-publish`
+is full. On the direct `IBus.PublishAsync` / `ISendEndpoint.SendAsync` path the background publisher then
+stops, waits and continues its batch from the nacked message: at most 3 attempts per batch, with 1 s and
+2 s between them. Confirmed messages are never sent again because of a nack. A message that is still refused
+in the last attempt is lost: the bus logs an error with its type and routing key and increments
+`barewire.publish.rejected`.
+
+- **Ordering.** Messages behind the nacked one wait for it, so a nack never changes the order in which the
+  bus publishes. A lost message leaves a gap: the last attempt sends the messages behind it anyway. When a
+  gap is not acceptable either, use the outbox with `OrderingMode.PerKey` (see
+  [Per-Key Consumer Ordering](per-key-ordering.md)).
+- **Attempts are counted per batch.** When several messages of one batch are nacked, the later ones get
+  fewer than 3 attempts.
+- **Duplicates.** When an exchange routes to several queues and only one of them refuses the message, the
+  others receive it again with every attempt. Keep consumers idempotent.
+- **Other publishes wait.** The bus publishes from one loop, so the pause between the attempts delays every
+  other message by up to 3 s per batch, also messages for other queues.
+- **Shutdown.** While the bus stops, each remaining message gets one last attempt.
+
+The limit is fixed. When losing a message is not acceptable, publish through the [outbox](outbox.md), which
+keeps retrying.
 
 ## Header trust boundary
 

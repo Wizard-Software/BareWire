@@ -1,7 +1,6 @@
 using System.Text;
 using AwesomeAssertions;
 using BareWire.Abstractions;
-using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Topology;
 using BareWire.Abstractions.Transport;
 using BareWire.Transport.RabbitMQ;
@@ -32,8 +31,8 @@ public sealed class RabbitMqTransportAdapterTests(AspireFixture fixture)
     private static OutboundMessage MakeMessage(string routingKey = "test-lifecycle") =>
         new(
             routingKey: routingKey,
-            // An empty BW-Exchange explicitly targets the AMQP default exchange; the adapter fails fast
-            // when neither this header nor the DefaultExchange option resolves an exchange.
+            // An empty BW-Exchange explicitly targets the AMQP default exchange; the adapter rejects a
+            // message when neither this header nor the DefaultExchange option resolves an exchange.
             headers: new Dictionary<string, string> { ["BW-Exchange"] = "" },
             body: Encoding.UTF8.GetBytes("{\"ping\":true}"),
             contentType: "application/json");
@@ -127,7 +126,7 @@ public sealed class RabbitMqTransportAdapterTests(AspireFixture fixture)
     // ── SendBatchAsync — exchange resolution ──────────────────────────────────
 
     [Fact]
-    public async Task SendBatchAsync_WithoutExchangeHeaderAndDefaultExchange_ThrowsTransportException()
+    public async Task SendBatchAsync_WithoutExchangeHeaderAndDefaultExchange_ReportsTheMessageAsNotConfirmed()
     {
         // Arrange — no DefaultExchange option and no BW-Exchange header on the message
         using CancellationTokenSource cts = new(TimeSpan.FromSeconds(30));
@@ -140,11 +139,100 @@ public sealed class RabbitMqTransportAdapterTests(AspireFixture fixture)
             contentType: "application/json");
 
         // Act
-        Func<Task> act = async () => await adapter.SendBatchAsync([message], cts.Token);
+        IReadOnlyList<SendResult> results = await adapter.SendBatchAsync([message], cts.Token);
 
-        // Assert — the adapter fails fast with a configuration error wrapped in a transport exception
-        (await act.Should().ThrowAsync<BareWireTransportException>())
-            .WithInnerException<BareWireConfigurationException>()
-            .WithMessage("*No exchange resolved*");
+        // Assert — only the message is rejected; an exception would fail (and make the bus retry) the whole batch
+        results.Should().ContainSingle().Which.IsConfirmed.Should().BeFalse();
+    }
+
+    // ── SendBatchAsync — broker nack ──────────────────────────────────────────
+
+    [Fact]
+    public async Task SendBatchAsync_WhenAFullQueueRejectsThePublish_ReportsARetryableResultAndLaterSucceeds()
+    {
+        // Arrange — the queue holds one message and the broker nacks the next one
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(30));
+        await using RabbitMqTransportAdapter adapter = CreateAdapter();
+        string queueName = $"test-nack-{Guid.NewGuid():N}";
+        RabbitMqTopologyConfigurator configurator = new();
+        configurator.DeclareQueue(queueName, arguments: new Dictionary<string, object>
+        {
+            ["x-max-length"] = 1,
+            ["x-overflow"] = "reject-publish",
+        });
+        await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
+
+        // Act — fill the queue, get nacked, make room, send the nacked message again
+        IReadOnlyList<SendResult> full =
+            await adapter.SendBatchAsync([MakeMessage(queueName), MakeMessage(queueName)], cts.Token);
+
+        FlowControlOptions flow = new() { MaxInFlightMessages = 1, InternalQueueCapacity = 10 };
+        await foreach (InboundMessage inbound in adapter.ConsumeAsync(queueName, flow, cts.Token))
+        {
+            await adapter.SettleAsync(SettlementAction.Ack, inbound, cts.Token);
+            break;
+        }
+
+        IReadOnlyList<SendResult> resent = await adapter.SendBatchAsync([MakeMessage(queueName)], cts.Token);
+
+        // Assert
+        full.Select(r => r.IsConfirmed).Should().Equal(true, false);
+        full[1].IsRetryable.Should().BeTrue("a full queue can accept the message later");
+        resent.Should().ContainSingle().Which.IsConfirmed.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task SendBatchUntilRefusedAsync_WhenResumedAfterANack_KeepsThePublishOrder()
+    {
+        // Arrange — the queue holds one message, so the broker nacks until the consumer makes room
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(30));
+        await using RabbitMqTransportAdapter adapter = CreateAdapter();
+        string queueName = $"test-nack-order-{Guid.NewGuid():N}";
+        RabbitMqTopologyConfigurator configurator = new();
+        configurator.DeclareQueue(queueName, arguments: new Dictionary<string, object>
+        {
+            ["x-max-length"] = 1,
+            ["x-overflow"] = "reject-publish",
+        });
+        await adapter.DeployTopologyAsync(configurator.Build(), cts.Token);
+
+        List<OutboundMessage> pending = [.. Enumerable.Range(1, 5).Select(i => new OutboundMessage(
+            routingKey: queueName,
+            headers: new Dictionary<string, string> { ["BW-Exchange"] = "" },
+            body: Encoding.UTF8.GetBytes($"{i}"),
+            contentType: "application/json"))];
+
+        // Act — nothing is consumed before the first send, so it must be refused at the second message
+        IReadOnlyList<SendResult> first =
+            await ((IOrderedRetryTransport)adapter).SendBatchUntilRefusedAsync(pending, cts.Token);
+        pending.RemoveRange(0, first.Count(r => r.IsConfirmed));
+
+        Task resend = Task.Run(
+            async () =>
+            {
+                while (pending.Count > 0)
+                {
+                    IReadOnlyList<SendResult> results =
+                        await ((IOrderedRetryTransport)adapter).SendBatchUntilRefusedAsync(pending, cts.Token);
+                    pending.RemoveRange(0, results.Count(r => r.IsConfirmed));
+                }
+            },
+            cts.Token);
+
+        List<string> received = [];
+        FlowControlOptions flow = new() { MaxInFlightMessages = 1, InternalQueueCapacity = 10 };
+        await foreach (InboundMessage inbound in adapter.ConsumeAsync(queueName, flow, cts.Token))
+        {
+            received.Add(Encoding.UTF8.GetString(inbound.Body));
+            await adapter.SettleAsync(SettlementAction.Ack, inbound, cts.Token);
+            if (received.Count == 5)
+                break;
+        }
+
+        await resend.WaitAsync(cts.Token);
+
+        // Assert
+        first.Select(r => r.IsConfirmed).Should().Equal(true, false, false, false, false);
+        received.Should().Equal("1", "2", "3", "4", "5");
     }
 }

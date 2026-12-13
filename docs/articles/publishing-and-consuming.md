@@ -436,7 +436,12 @@ in the following order — from highest to lowest priority:
 | a | Explicit `BW-Exchange` header supplied by the caller in `PublishAsync(msg, headers, ct)` | Always, when present — including an empty value (the `queue:` URI scheme relies on an empty header). |
 | b | Type → exchange mapping from `MapExchange<T>(...)` | When (a) is absent — BareWire injects `BW-Exchange` into the outbound headers. |
 | c | Global `DefaultExchange(...)` | When neither (a) nor (b) applied — the transport adapter falls back to `RabbitMqTransportOptions.DefaultExchange`. |
-| d | None of the above | `BareWireConfigurationException` at publish time — configuration is incomplete. |
+| d | None of the above | `PublishAsync<T>` throws `BareWireConfigurationException` that names the message type — configuration is incomplete. |
+
+Case (d) applies to the RabbitMQ transport. Paths that carry no message type at the call site
+(`PublishRawAsync`, sends to an address that is neither `queue:` nor `exchange:`, and rows already stored
+in the outbox) do not throw: the transport logs an error with the message type (when known) and the
+routing key, reports that message as not confirmed, and sends the rest of the batch.
 
 This lets `bus.PublishAsync(new PaymentRequested(...), ct)` land on
 `payments.topic` without any extra code at the call site, while a caller that

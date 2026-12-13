@@ -54,7 +54,8 @@ process memory only:
 - A rejection on the direct `PublishAsync` / send path (a full queue, an oversized body, an
   unresolved exchange, or an unroutable message when `GuaranteedRouting` is enabled) is **not**
   returned to the caller — `IBus.PublishAsync` is fire-and-forget and the bus publishing loop does
-  not retry it. The rejection is visible only in the transport's logs and metrics on that path.
+  not retry it. On that path the rejection is visible only in logs and metrics, those of the transport and
+  those of the bus (an error log entry and `barewire.publish.rejected`).
 - The transactional outbox dispatcher does inspect the send result and retries a rejection until the
   transport accepts the message. That retry only covers *admission* into the in-memory queue —
   messages the queue has already accepted are still lost on a process restart or crash. The outbox is

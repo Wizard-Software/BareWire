@@ -23,6 +23,8 @@ internal sealed partial class BareWireBus : IBus
         new Dictionary<string, string>();
 
     private readonly ITransportAdapter? _adapter;
+    private readonly IPublishDestinationValidator? _destinationValidator;
+    private readonly IOrderedRetryTransport? _orderedRetryTransport;
     private readonly ISerializerResolver _serializerResolver;
     private readonly MessagePipeline _pipeline;
     private readonly FlowController _flowController;
@@ -96,6 +98,13 @@ internal sealed partial class BareWireBus : IBus
     // retries so a poison batch / sustained outage cannot wedge the bus indefinitely.
     private const int DefaultPublisherMaxSendAttempts = 10;
 
+    // Send attempts in total for a batch with a message the transport reports as not confirmed but retryable (a broker
+    // nack). Per batch, not per message: it bounds how long one batch can hold up the loop.
+    // Lower than the limit for exceptions: an exception usually means that nothing can be sent, while a nack often
+    // concerns one destination (for example a full queue), and the single publisher loop holds up all the others
+    // while it waits.
+    private const int MaxUnconfirmedSendAttempts = 3;
+
     // Upper bound for the whole shutdown drain. A transport may wait on broker flow control (for example a
     // blocked RabbitMQ publish connection) for as long as the caller's token allows, so the drain needs its own
     // deadline or a stop would never return. Batches still unsent when it passes are logged and abandoned.
@@ -124,6 +133,8 @@ internal sealed partial class BareWireBus : IBus
         // BareWireConfigurationException FIRST, instead of a raw NRE/InvalidOperationException leaking
         // out during DI graph construction.
         _adapter = adapter;
+        _destinationValidator = adapter as IPublishDestinationValidator;
+        _orderedRetryTransport = adapter as IOrderedRetryTransport;
         _serializerResolver = serializerResolver ?? throw new ArgumentNullException(nameof(serializerResolver));
         _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
         _flowController = flowController ?? throw new ArgumentNullException(nameof(flowController));
@@ -299,6 +310,10 @@ internal sealed partial class BareWireBus : IBus
             }
 
             ContributeOutboundHeaders(serializer, mergedHeaders);
+
+            // Fail here, where the caller sees it and the message type is known. The publisher loop can only log.
+            if (_destinationValidator is not null && !mergedHeaders.ContainsKey("BW-Exchange"))
+                _destinationValidator.ThrowIfNoDefaultDestination(typeof(T));
 
             OutboundMessage outbound = MessagePipeline.ProcessOutboundAsync(
                 message,
@@ -553,9 +568,7 @@ internal sealed partial class BareWireBus : IBus
                     if (batch.Count == 0)
                         continue;
 
-                    // Pass a snapshot so the adapter sees a stable collection even after the batch is cleared.
-                    OutboundMessage[] snapshot = TakeSnapshot(batch);
-                    await SendBatchWithRetryAsync(adapter, snapshot, ct).ConfigureAwait(false);
+                    await SendBatchWithRetryAsync(adapter, batch, ct).ConfigureAwait(false);
                     ReleaseBatch(batch);
                     batch.Clear();
                 }
@@ -578,15 +591,7 @@ internal sealed partial class BareWireBus : IBus
 
                 if (batch.Count >= maxBatchSize)
                 {
-                    OutboundMessage[] drainSnapshot = TakeSnapshot(batch);
-                    try
-                    {
-                        await adapter.SendBatchAsync(drainSnapshot, drainToken).ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        LogDrainError(_logger, ex);
-                    }
+                    await SendDrainedBatchAsync(adapter, batch, drainToken).ConfigureAwait(false);
 
                     // Sent or lost: there is no further attempt after the drain, so nothing is pending any more.
                     ReleaseBatch(batch);
@@ -596,21 +601,31 @@ internal sealed partial class BareWireBus : IBus
 
             if (batch.Count > 0)
             {
-                OutboundMessage[] finalSnapshot = TakeSnapshot(batch);
-                try
-                {
-                    await adapter.SendBatchAsync(finalSnapshot, drainToken).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    LogDrainError(_logger, ex);
-                }
-
+                await SendDrainedBatchAsync(adapter, batch, drainToken).ConfigureAwait(false);
                 ReleaseBatch(batch);
             }
         }
     }
 
+    // One attempt only: the bus is stopping.
+    private async Task SendDrainedBatchAsync(
+        ITransportAdapter adapter, List<OutgoingMessage> batch, CancellationToken drainToken)
+    {
+        try
+        {
+            IReadOnlyList<SendResult> results =
+                await adapter.SendBatchAsync(TakeSnapshot(batch), drainToken).ConfigureAwait(false);
+
+            if (HasUnconfirmed(results))
+                SettleUnconfirmed(batch, results, attempt: 1, keepRetryable: false);
+        }
+        catch (Exception ex)
+        {
+            LogDrainError(_logger, ex);
+        }
+    }
+
+    // A snapshot, so the adapter sees a stable collection even after the batch is changed or cleared.
     private static OutboundMessage[] TakeSnapshot(List<OutgoingMessage> batch)
     {
         OutboundMessage[] snapshot = new OutboundMessage[batch.Count];
@@ -634,20 +649,31 @@ internal sealed partial class BareWireBus : IBus
     // was sent or dropped), which also releases publish backpressure. The batch is retained across
     // retries (no message is dropped while retrying). Cancellation (shutdown) propagates out as
     // OperationCanceledException so the outer graceful-drain handler takes over.
+    // A batch that was sent can still contain messages the transport did not confirm. Those it marks as retryable are
+    // sent again, in at most MaxUnconfirmedSendAttempts attempts of the batch; every other message leaves the batch at
+    // once, so neither a later attempt nor the shutdown drain sends a confirmed message twice. Every attempt but the
+    // last stops at the first retryable refusal, so no later message overtakes the one that is sent again. The last one
+    // sends everything: a message refused there leaves a gap, but nothing arrives out of order.
     private async Task SendBatchWithRetryAsync(
         ITransportAdapter adapter,
-        OutboundMessage[] snapshot,
+        List<OutgoingMessage> batch,
         CancellationToken ct)
     {
+        OutboundMessage[] snapshot = TakeSnapshot(batch);
+        TimeSpan unconfirmedDelay = _publisherRetryInitialDelay;
+        int unconfirmedAttempt = 0;
         TimeSpan delay = _publisherRetryInitialDelay;
         int attempt = 0;
 
         while (true)
         {
+            IReadOnlyList<SendResult> results;
             try
             {
-                await adapter.SendBatchAsync(snapshot, ct).ConfigureAwait(false);
-                return;
+                bool lastAttempt = unconfirmedAttempt + 1 >= MaxUnconfirmedSendAttempts;
+                results = _orderedRetryTransport is not null && !lastAttempt
+                    ? await _orderedRetryTransport.SendBatchUntilRefusedAsync(snapshot, ct).ConfigureAwait(false)
+                    : await adapter.SendBatchAsync(snapshot, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -682,9 +708,89 @@ internal sealed partial class BareWireBus : IBus
                 delay = delay < s_publisherRetryMaxDelay
                     ? TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, s_publisherRetryMaxDelay.Ticks))
                     : s_publisherRetryMaxDelay;
+                continue;
             }
+
+            if (!HasUnconfirmed(results))
+                return;
+
+            unconfirmedAttempt++;
+            SettleUnconfirmed(
+                batch,
+                results,
+                unconfirmedAttempt,
+                keepRetryable: unconfirmedAttempt < MaxUnconfirmedSendAttempts);
+
+            if (batch.Count == 0)
+                return;
+
+            LogPublisherUnconfirmedRetry(
+                _logger,
+                batch.Count,
+                unconfirmedAttempt,
+                MaxUnconfirmedSendAttempts,
+                unconfirmedDelay.TotalMilliseconds);
+            snapshot = TakeSnapshot(batch);
+
+            await Task.Delay(unconfirmedDelay, ct).ConfigureAwait(false);
+            unconfirmedDelay *= 2;
         }
     }
+
+    // Runs for every batch, so it must not allocate. An adapter that returns fewer results than messages says nothing
+    // about the rest; those count as sent.
+    private static bool HasUnconfirmed(IReadOnlyList<SendResult> results)
+    {
+        for (int i = 0; i < results.Count; i++)
+        {
+            if (!results[i].IsConfirmed)
+                return true;
+        }
+
+        return false;
+    }
+
+    // Leaves in the batch, in order, only the messages worth another attempt and releases the others. Those that stay
+    // unconfirmed are lost: each one is counted, and the log gets one entry per message type and routing key, so a
+    // full destination does not flood it.
+    private void SettleUnconfirmed(
+        List<OutgoingMessage> batch, IReadOnlyList<SendResult> results, int attempt, bool keepRetryable)
+    {
+        List<OutgoingMessage> settled = new(batch.Count);
+        Dictionary<(string MessageType, string RoutingKey), int> lost = [];
+        int kept = 0;
+
+        for (int i = 0; i < batch.Count; i++)
+        {
+            OutgoingMessage outgoing = batch[i];
+            SendResult? result = i < results.Count ? results[i] : null;
+
+            if (keepRetryable && result is { IsConfirmed: false, IsRetryable: true })
+            {
+                batch[kept++] = outgoing;
+                continue;
+            }
+
+            settled.Add(outgoing);
+            if (result is not { IsConfirmed: false })
+                continue;
+
+            string messageType = GetMessageTypeTag(outgoing.Message);
+            _instrumentation.RecordPublishRejected(outgoing.MetricEndpoint, messageType);
+
+            (string, string) key = (messageType, outgoing.Message.RoutingKey);
+            lost[key] = lost.GetValueOrDefault(key) + 1;
+        }
+
+        batch.RemoveRange(kept, batch.Count - kept);
+        ReleaseBatch(settled);
+
+        foreach (((string messageType, string routingKey), int count) in lost)
+            LogPublishNotConfirmed(_logger, count, messageType, routingKey, attempt);
+    }
+
+    private static string GetMessageTypeTag(OutboundMessage message) =>
+        message.Headers.TryGetValue("BW-MessageType", out string? type) ? type : "unknown";
 
     // Classifies deterministic, non-retryable failures: configuration/validation/serialization
     // errors that will fail identically on every retry. These are dropped immediately rather than
@@ -875,9 +981,7 @@ internal sealed partial class BareWireBus : IBus
         }
 
         _instrumentation.RecordPublishPending(dropped.MetricEndpoint, -1);
-        _instrumentation.RecordPublishRejected(
-            dropped.MetricEndpoint,
-            dropped.Message.Headers.TryGetValue("BW-MessageType", out string? type) ? type : "unknown");
+        _instrumentation.RecordPublishRejected(dropped.MetricEndpoint, GetMessageTypeTag(dropped.Message));
     }
 
     // Not async: no state machine and no allocation when TryWrite accepts the message.
@@ -984,6 +1088,20 @@ internal sealed partial class BareWireBus : IBus
                   "the failure is non-retryable or the retry limit was exhausted. These messages were " +
                   "NOT delivered; the publisher loop continues with subsequent messages.")]
     private static partial void LogPublisherBatchDropped(ILogger logger, int messageCount, int attempts, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "The broker refused a message (batch attempt {Attempt} of {MaxAttempts}). It and the messages " +
+                  "behind it ({MessageCount} in total) are held back to keep their order and are sent after " +
+                  "{DelayMs:F0} ms.")]
+    private static partial void LogPublisherUnconfirmedRetry(
+        ILogger logger, int messageCount, int attempt, int maxAttempts, double delayMs);
+
+    [LoggerMessage(Level = LogLevel.Error,
+        Message = "The transport did not confirm {MessageCount} message(s) of type '{MessageType}' with routing key " +
+                  "'{RoutingKey}' after {Attempts} batch attempt(s). They may be lost and will NOT be sent again; " +
+                  "the publisher loop continues with subsequent messages.")]
+    private static partial void LogPublishNotConfirmed(
+        ILogger logger, int messageCount, string messageType, string routingKey, int attempts);
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Error draining outgoing channel during shutdown.")]
