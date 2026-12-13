@@ -556,7 +556,7 @@ internal sealed partial class BareWireBus : IBus
                     // Pass a snapshot so the adapter sees a stable collection even after the batch is cleared.
                     OutboundMessage[] snapshot = TakeSnapshot(batch);
                     await SendBatchWithRetryAsync(adapter, snapshot, ct).ConfigureAwait(false);
-                    ReleaseSentBatch(batch);
+                    ReleaseBatch(batch);
                     batch.Clear();
                 }
                 finally
@@ -582,13 +582,14 @@ internal sealed partial class BareWireBus : IBus
                     try
                     {
                         await adapter.SendBatchAsync(drainSnapshot, drainToken).ConfigureAwait(false);
-                        ReleaseSentBatch(batch);
                     }
                     catch (Exception ex)
                     {
                         LogDrainError(_logger, ex);
                     }
 
+                    // Sent or lost: there is no further attempt after the drain, so nothing is pending any more.
+                    ReleaseBatch(batch);
                     batch.Clear();
                 }
             }
@@ -599,12 +600,13 @@ internal sealed partial class BareWireBus : IBus
                 try
                 {
                     await adapter.SendBatchAsync(finalSnapshot, drainToken).ConfigureAwait(false);
-                    ReleaseSentBatch(batch);
                 }
                 catch (Exception ex)
                 {
                     LogDrainError(_logger, ex);
                 }
+
+                ReleaseBatch(batch);
             }
         }
     }
@@ -830,7 +832,7 @@ internal sealed partial class BareWireBus : IBus
             Interlocked.Decrement(ref _byteBudgetWaiterCount);
     }
 
-    private void ReleaseSentBatch(List<OutgoingMessage> batch)
+    private void ReleaseBatch(List<OutgoingMessage> batch)
     {
         long batchTotalBytes = 0L;
         foreach (OutgoingMessage outgoing in batch)
@@ -1104,7 +1106,7 @@ internal sealed partial class BareWireBus : IBus
                 if (_bus._outboundInterceptor is { IsCapturing: true } && _bus.TryIntercept(outbound, typeof(T).Name))
                     return;
 
-                // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in ReleaseSentBatch.
+                // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in ReleaseBatch.
                 bool waited = await _bus.ReserveByteBudgetAsync(outbound.Body.Length, cancellationToken)
                     .ConfigureAwait(false);
                 OutgoingMessage outgoing = new(outbound, isResponse);
@@ -1204,7 +1206,7 @@ internal sealed partial class BareWireBus : IBus
                 if (_bus._outboundInterceptor is { IsCapturing: true } && _bus.TryInterceptRaw(outbound, "raw"))
                     return;
 
-                // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in ReleaseSentBatch.
+                // Same order as PublishAsync<T>; the pending +1 pairs with the -1 in ReleaseBatch.
                 bool waited = await _bus.ReserveByteBudgetAsync(outbound.Body.Length, cancellationToken)
                     .ConfigureAwait(false);
                 OutgoingMessage outgoing = new(outbound, isResponse);

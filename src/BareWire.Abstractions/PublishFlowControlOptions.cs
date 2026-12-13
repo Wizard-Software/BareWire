@@ -24,7 +24,8 @@ public sealed class PublishFlowControlOptions
     /// <remarks>
     /// Applies only when <see cref="FullMode"/> is <see cref="BoundedChannelFullMode.Wait"/>: a publish that does not
     /// fit waits until enough pending payloads are sent. A single message larger than this limit is not rejected; it
-    /// waits until no other message is pending and is then sent on its own.
+    /// waits until no other message is pending. The limit is soft: publishers that find room at the same moment can
+    /// exceed it together.
     /// </remarks>
     public long MaxPendingBytes { get; set; } = 256 * 1024 * 1024;
 

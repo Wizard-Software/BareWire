@@ -322,6 +322,35 @@ public sealed class PublishBackpressureTests
         await bus.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(3)] // only the final, partial batch
+    [InlineData(150)] // full batches as well
+    public async Task DisposeAsync_TransportRejectsTheRemainingMessages_ReleasesTheirPendingAccounting(int messages)
+    {
+        PublishCounters counters = new();
+        TaskCompletionSource firstSend = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        RecordingTransportAdapter transport = new()
+        {
+            OnSend = async cancellationToken =>
+            {
+                if (firstSend.TrySetResult())
+                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                throw new InvalidOperationException("broker is gone");
+            },
+        };
+        var (bus, _) = CreateBus(instrumentation: CreateRecordingInstrumentation(counters), transport: transport);
+        bus.StartPublishing();
+        await PublishBytesAsync(bus, 4);
+        await firstSend.Task.WaitAsync(s_limit, TestContext.Current.CancellationToken);
+        for (int i = 0; i < messages; i++)
+            await PublishBytesAsync(bus, 4);
+
+        await bus.DisposeAsync();
+
+        bus.PendingBytes.Should().Be(0);
+        Volatile.Read(ref counters.PendingSum).Should().Be(0);
+    }
+
     private sealed class PublishCounters
     {
         public int PendingSum;
