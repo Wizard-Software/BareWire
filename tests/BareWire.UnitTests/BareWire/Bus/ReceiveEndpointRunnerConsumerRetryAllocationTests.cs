@@ -17,6 +17,7 @@ public sealed class ReceiveEndpointRunnerConsumerRetryAllocationTests
     private const int LargeBatch = 1200;
     private const double ConsumerPolicyBudgetBytesPerMessage = 512;
     private const double NoPolicyToleranceBytesPerMessage = 64;
+    private const int MeasurementsPerBatch = 5;
 
     [Fact]
     public async Task RunAsync_ConsumerRetryConfiguredSuccessPath_AllocatesLessThanBudgetPerMessage()
@@ -51,9 +52,19 @@ public sealed class ReceiveEndpointRunnerConsumerRetryAllocationTests
 
     private static async Task<double> SlopeAsync(bool withPolicy)
     {
-        long small = await MeasureAsync(SmallBatch, withPolicy);
-        long large = await MeasureAsync(LargeBatch, withPolicy);
+        long small = await LowestAsync(SmallBatch, withPolicy);
+        long large = await LowestAsync(LargeBatch, withPolicy);
         return (large - small) / (double)(LargeBatch - SmallBatch);
+    }
+
+    // The counter covers the whole process, so work left over from other tests can only add to a measurement.
+    private static async Task<long> LowestAsync(int messageCount, bool withPolicy)
+    {
+        long lowest = long.MaxValue;
+        for (int i = 0; i < MeasurementsPerBatch; i++)
+            lowest = Math.Min(lowest, await MeasureAsync(messageCount, withPolicy));
+
+        return lowest;
     }
 
     private static async Task<long> MeasureAsync(int messageCount, bool withPolicy)

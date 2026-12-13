@@ -24,7 +24,8 @@ public sealed class RabbitMqTransportAdapterPublishConnectionLimitTests
     private const string PublishName = "BareWire-publish";
 
     // Upper bound for an assertion that must not hang; never a fixed delay.
-    private static readonly TimeSpan Guard = TimeSpan.FromSeconds(5);
+    // Only ends a test that hangs, so it leaves room for a busy build machine.
+    private static readonly TimeSpan Guard = TimeSpan.FromSeconds(30);
 
     private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(200);
 
@@ -424,8 +425,8 @@ public sealed class RabbitMqTransportAdapterPublishConnectionLimitTests
     [Fact]
     public async Task DisposeAsync_WhenReplacedConnectionCloseInProgress_AwaitsItBeforeReturning()
     {
-        // Arrange
-        await using RabbitMqTransportAdapter adapter = CreateAdapter();
+        // Arrange — the clock stands still, so no time limit of the adapter ends the wait.
+        await using RabbitMqTransportAdapter adapter = CreateAdapter(new FakeTimeProvider());
         IConnection first = CreateOpenConnection();
         IConnection second = CreateOpenConnection();
         var closeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -438,15 +439,17 @@ public sealed class RabbitMqTransportAdapterPublishConnectionLimitTests
         await OpenThenMarkClosedAsync(adapter, first);
         await adapter.SendBatchAsync([CreateOutboundMessage()]).WaitAsync(Guard);
         await EventuallyAsync(() => Received(first, "CloseAsync"));
-        _ = Task.Delay(TimeSpan.FromMilliseconds(300)).ContinueWith(
-            _ => closeGate.TrySetResult(), TaskScheduler.Default);
 
         try
         {
             // Act
-            await adapter.DisposeAsync().AsTask().WaitAsync(Guard);
+            Task dispose = adapter.DisposeAsync().AsTask();
+            bool returnedEarly = dispose.IsCompleted;
+            closeGate.SetResult();
+            await dispose.WaitAsync(Guard);
 
             // Assert — the background close finished (and disposed the connection) before DisposeAsync returned.
+            returnedEarly.Should().BeFalse();
             await first.Received(1).DisposeAsync();
         }
         finally
