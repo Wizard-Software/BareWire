@@ -249,8 +249,7 @@ internal sealed partial class BareWireBusControl : IBusControl
                 isBusClosed: () => _bus.IsClosed);
 
             TaskCompletionSource subscribed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            _consumersSubscribed.Add(subscribed.Task);
-            _consumeTasks.Add(Task.Run(
+            Task consumer = Task.Run(
                 () =>
                 {
                     // The loop reaches the transport before it first yields, so the endpoint has its consumer once
@@ -259,7 +258,12 @@ internal sealed partial class BareWireBusControl : IBusControl
                     subscribed.TrySetResult();
                     return loop;
                 },
-                CancellationToken.None));
+                CancellationToken.None);
+            lock (_stateLock)
+            {
+                _consumersSubscribed.Add(subscribed.Task);
+                _consumeTasks.Add(consumer);
+            }
         }
 
         LogBusStarted(_logger, _bus.BusId);
@@ -292,41 +296,63 @@ internal sealed partial class BareWireBusControl : IBusControl
         }
 
         // Cancel consume loops.
-        if (_consumeCts is not null)
+        (CancellationTokenSource? consumeCts, Task[] consumeTasks) = TakeConsumers();
+        if (consumeCts is not null)
         {
-            CancellationTokenSource consumeCts = _consumeCts;
             await CancelConsumersAsync(consumeCts).ConfigureAwait(false);
 
             // A handler that ignores its token may be blocked in a publish that only closing the bus can end, so the
             // wait needs a limit: the caller's token, or DrainTimeout when that token cannot be cancelled.
-            Task consumersEnded = WaitForConsumersAsync([.. _consumeTasks]);
+            Task consumersEnded = WaitForConsumersAsync(consumeTasks);
             TimeSpan handlerLimit = cancellationToken.CanBeCanceled ? Timeout.InfiniteTimeSpan : _drainTimeout;
             bool ended = await EndsWithinAsync(consumersEnded, handlerLimit, cancellationToken).ConfigureAwait(false);
 
             if (!ended)
             {
                 LogHandlersInterrupted(_logger, _bus.BusId);
-                await _bus.DisposeAsync().ConfigureAwait(false);
-
-                // The blocked publishes have failed: let their handlers end and give the messages back.
-                ended = await EndsWithinAsync(consumersEnded, _interruptedHandlerGrace, CancellationToken.None)
-                    .ConfigureAwait(false);
-                if (!ended)
-                    LogHandlersAbandoned(_logger, _bus.BusId, _interruptedHandlerGrace.TotalMilliseconds);
+                await CloseUnderConsumersAsync(consumeCts, consumersEnded).ConfigureAwait(false);
             }
-
-            // A handler that still runs keeps using the token, so its source is then left to the garbage collector.
-            if (ended)
+            else
+            {
                 consumeCts.Dispose();
-
-            _consumeCts = null;
-            _consumeTasks.Clear();
-            _consumersSubscribed.Clear();
+            }
         }
 
         await _bus.DisposeAsync().ConfigureAwait(false);
 
         LogBusStopped(_logger, _bus.BusId);
+    }
+
+    // Only the first caller, StopAsync or DisposeAsync, gets the consumers and has to stop them.
+    private (CancellationTokenSource? ConsumeCts, Task[] ConsumeTasks) TakeConsumers()
+    {
+        lock (_stateLock)
+        {
+            CancellationTokenSource? consumeCts = _consumeCts;
+            Task[] consumeTasks = [.. _consumeTasks];
+            _consumeCts = null;
+            _consumeTasks.Clear();
+            _consumersSubscribed.Clear();
+            return (consumeCts, consumeTasks);
+        }
+    }
+
+    // Closes the bus while cancelled consumers still run. Their blocked publishes fail, and they get a short time to
+    // end and to give their messages back.
+    private async Task CloseUnderConsumersAsync(CancellationTokenSource consumeCts, Task consumersEnded)
+    {
+        await _bus.DisposeAsync().ConfigureAwait(false);
+
+        // A handler that still runs keeps using the token, so its source is then left to the garbage collector.
+        if (await EndsWithinAsync(consumersEnded, _interruptedHandlerGrace, CancellationToken.None)
+            .ConfigureAwait(false))
+        {
+            consumeCts.Dispose();
+        }
+        else
+        {
+            LogHandlersAbandoned(_logger, _bus.BusId, _interruptedHandlerGrace.TotalMilliseconds);
+        }
     }
 
     // Never throws: a callback that a handler registered on its token must not keep the bus open.
@@ -335,10 +361,6 @@ internal sealed partial class BareWireBusControl : IBusControl
         try
         {
             await consumeCts.CancelAsync().ConfigureAwait(false);
-        }
-        catch (ObjectDisposedException)
-        {
-            // A concurrent StopAsync has already stopped the consumers.
         }
         catch (Exception ex)
         {
@@ -405,7 +427,10 @@ internal sealed partial class BareWireBusControl : IBusControl
 
             // A transport drains only the queues that have a consumer. Right after the start a consumer may not be
             // there yet, and the messages of its queue would be dropped.
-            await Task.WhenAll(_consumersSubscribed).WaitAsync(budgetCts.Token).ConfigureAwait(false);
+            Task[] consumersSubscribed;
+            lock (_stateLock)
+                consumersSubscribed = [.. _consumersSubscribed];
+            await Task.WhenAll(consumersSubscribed).WaitAsync(budgetCts.Token).ConfigureAwait(false);
 
             while (true)
             {
@@ -685,9 +710,13 @@ internal sealed partial class BareWireBusControl : IBusControl
     {
         // Without StopAsync (a host disposes the services when its start fails) the consumers are still running. They
         // must not take further messages, and a message whose handler fails because the bus is closed goes back to the
-        // transport only when its consumer is stopping.
-        if (_consumeCts is { } consumeCts)
+        // transport only when its consumer is stopping. The wait is for that: a container closes the transport next.
+        (CancellationTokenSource? consumeCts, Task[] consumeTasks) = TakeConsumers();
+        if (consumeCts is not null)
+        {
             await CancelConsumersAsync(consumeCts).ConfigureAwait(false);
+            await CloseUnderConsumersAsync(consumeCts, WaitForConsumersAsync(consumeTasks)).ConfigureAwait(false);
+        }
 
         await _bus.DisposeAsync().ConfigureAwait(false);
     }

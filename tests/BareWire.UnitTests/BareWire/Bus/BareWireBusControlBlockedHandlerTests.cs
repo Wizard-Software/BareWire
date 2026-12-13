@@ -113,7 +113,7 @@ public sealed class BareWireBusControlBlockedHandlerTests
         bool ordered, bool synchronous)
     {
         // A host whose start fails disposes the bus without stopping it.
-        Scenario scenario = new() { Publishes = 2 };
+        Scenario scenario = new() { Publishes = 2, CleanupAfterFailure = TimeSpan.FromMilliseconds(200) };
         await using Harness h = await Harness.StartAsync(scenario, drains: false, ordered, s_stopAfter);
         await h.BlockSendsAsync();
         for (int i = 0; i < 3; i++)
@@ -125,13 +125,32 @@ public sealed class BareWireBusControlBlockedHandlerTests
         else
             await h.Control.DisposeAsync();
 
-        long start = Stopwatch.GetTimestamp();
-        while (h.Transport.Settlements.IsEmpty && Stopwatch.GetElapsedTime(start) < s_limit)
-            await Task.Delay(10, TestContext.Current.CancellationToken);
-        await Task.Delay(200, TestContext.Current.CancellationToken); // time for a loop that wrongly keeps consuming
-        h.Transport.Settlements.Should().NotBeEmpty().And.OnlyContain(static a => a == SettlementAction.Requeue);
+        // The container closes the transport right after the bus, so the message must be back by now.
+        h.Transport.Settlements.Should().HaveCount(h.Transport.TakenMessages)
+            .And.OnlyContain(static a => a == SettlementAction.Requeue);
         if (!ordered) // an ordered lane still runs the messages it has already taken
             scenario.Attempts.Should().Be(1, "no further message reaches a handler that can no longer publish");
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WithoutStopAndHandlerNeverEnds_WaitsForTheGraceOnlyOnce()
+    {
+        TimeSpan grace = TimeSpan.FromMilliseconds(500);
+        Scenario scenario = new() { WorkBeforePublish = Timeout.InfiniteTimeSpan };
+        await using Harness h = await Harness.StartAsync(
+            scenario, drains: false, ordered: false, s_stopAfter, grace: grace);
+        await h.DeliverAsync();
+        await scenario.Started.WaitAsync(s_limit);
+
+        long start = Stopwatch.GetTimestamp();
+        await h.Control.DisposeAsync().AsTask().WaitAsync(s_limit, TestContext.Current.CancellationToken);
+        TimeSpan first = Stopwatch.GetElapsedTime(start);
+
+        // A container disposes the bus once per service it is registered as.
+        Task second = h.Control.DisposeAsync().AsTask();
+
+        first.Should().BeGreaterThan(grace * 0.8);
+        second.IsCompleted.Should().BeTrue("the handler has already had its time");
     }
 
     [Fact]
@@ -183,6 +202,8 @@ public sealed class BareWireBusControlBlockedHandlerTests
 
         public bool ThrowsOnCancellation { get; init; }
 
+        public TimeSpan CleanupAfterFailure { get; init; }
+
         public Task Started => _started.Task;
 
         public Task PublishBlocked => _publishBlocked.Task;
@@ -212,6 +233,7 @@ public sealed class BareWireBusControlBlockedHandlerTests
             catch (Exception ex)
             {
                 Failure = ex;
+                await Task.Delay(CleanupAfterFailure, CancellationToken.None);
                 throw;
             }
         }
@@ -228,6 +250,7 @@ public sealed class BareWireBusControlBlockedHandlerTests
         private readonly TaskCompletionSource _sendBlocked = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _unsettled;
         private int _sentMessages;
+        private int _takenMessages;
 
         public bool BlockSends { get; set; }
 
@@ -238,6 +261,8 @@ public sealed class BareWireBusControlBlockedHandlerTests
         public ConcurrentQueue<SettlementAction> Settlements { get; } = new();
 
         public int SentMessages => Volatile.Read(ref _sentMessages);
+
+        public int TakenMessages => Volatile.Read(ref _takenMessages);
 
         public string TransportName => "test";
 
@@ -270,7 +295,10 @@ public sealed class BareWireBusControlBlockedHandlerTests
         {
             BeforeConsume?.Invoke();
             await foreach (InboundMessage message in _inbound.Reader.ReadAllAsync(cancellationToken))
+            {
+                Interlocked.Increment(ref _takenMessages);
                 yield return message;
+            }
         }
 
         public Task SettleAsync(
