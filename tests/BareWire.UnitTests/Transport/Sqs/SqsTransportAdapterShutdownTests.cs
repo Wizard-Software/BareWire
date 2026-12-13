@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Amazon.SQS;
 using Amazon.SQS.Model;
 using AwesomeAssertions;
@@ -6,6 +5,7 @@ using BareWire.Abstractions;
 using BareWire.Abstractions.Transport;
 using BareWire.Transport.AWS.SQS;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using NSubstitute;
 using Xunit;
 
@@ -234,26 +234,43 @@ public sealed class SqsTransportAdapterShutdownTests
     [Fact]
     public async Task ConsumeAsync_SlowBroker_DrainFinishesWithinSharedBudget()
     {
-        IAmazonSQS client = CreateClient(out TaskCompletionSource idle, 10, 10);
+        IAmazonSQS client = CreateClient(out TaskCompletionSource idle, 10, 10, 10);
+        var clock = new FakeTimeProvider();
+        var secondCall = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
         client.ChangeMessageVisibilityBatchAsync(
                 Arg.Any<ChangeMessageVisibilityBatchRequest>(), Arg.Any<CancellationToken>())
-            .Returns(ci => BlockUntilCancelledAsync<ChangeMessageVisibilityBatchResponse>(ci.Arg<CancellationToken>()));
+            .Returns(ci =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    clock.Advance(TimeSpan.FromMilliseconds(200));
+                    return Task.FromResult(new ChangeMessageVisibilityBatchResponse());
+                }
+
+                secondCall.TrySetResult();
+                return BlockUntilCancelledAsync<ChangeMessageVisibilityBatchResponse>(ci.Arg<CancellationToken>());
+            });
         var logger = new CapturingLogger();
         var adapter = new SqsTransportAdapter(Options(), logger, client)
         {
             ShutdownDrainBudget = TimeSpan.FromMilliseconds(300),
+            ShutdownTimeProvider = clock,
         };
         using var cts = new CancellationTokenSource();
 
         IAsyncEnumerator<InboundMessage> enumerator = await ReadFirstAsync(adapter, idle, cts.Token);
         await cts.CancelAsync();
 
-        var stopwatch = Stopwatch.StartNew();
-        await enumerator.DisposeAsync().AsTask().WaitAsync(_guard, TestContext.Current.CancellationToken);
-        stopwatch.Stop();
+        Task stop = enumerator.DisposeAsync().AsTask();
+        await secondCall.Task.WaitAsync(_guard, TestContext.Current.CancellationToken);
+        stop.IsCompleted.Should().BeFalse("100 ms of the budget are left");
 
-        stopwatch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(3), "the whole drain shares one budget");
-        await client.Received(1).ChangeMessageVisibilityBatchAsync(
+        // The first call used 200 ms, so the second one gets only the rest, not a budget of its own.
+        clock.Advance(TimeSpan.FromMilliseconds(100));
+        await stop.WaitAsync(_guard, TestContext.Current.CancellationToken);
+
+        await client.Received(2).ChangeMessageVisibilityBatchAsync(
             Arg.Any<ChangeMessageVisibilityBatchRequest>(), Arg.Any<CancellationToken>());
         adapter.InFlightRegistry.Count.Should().Be(1);
         logger.Warnings.Should().ContainSingle().Which.Should().Contain("budget");

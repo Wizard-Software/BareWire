@@ -113,7 +113,10 @@ internal sealed partial class AzureServiceBusTransportAdapter : ITransportAdapte
     /// </summary>
     internal TimeSpan SettlementBudget { get; set; } = AzureServiceBusSettlementDrain.Budget;
 
-    /// <summary>Gets or sets the time source of the settlement wait. Read when <c>ConsumeAsync</c> is called.</summary>
+    /// <summary>
+    /// Gets or sets the time source of the settlement wait and of the shutdown budget of the consumers. Read when
+    /// <c>ConsumeAsync</c> is called.
+    /// </summary>
     internal TimeProvider SettlementTimeProvider { get; set; } = TimeProvider.System;
 
     /// <inheritdoc />

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using AwesomeAssertions;
 using BareWire.Abstractions;
 using BareWire.Abstractions.Transport;
@@ -7,6 +6,7 @@ using Google.Cloud.PubSub.V1;
 using Google.Protobuf;
 using Grpc.Core;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using NSubstitute;
 using Xunit;
 
@@ -228,22 +228,39 @@ public sealed class PubSubTransportAdapterShutdownTests
     public async Task ConsumeAsync_SlowBroker_DrainFinishesWithinSharedBudget()
     {
         var logger = new CapturingLogger();
-        var (adapter, subscriber, idle) = CreateAdapter(logger, 1000, 1000);
+        var (adapter, subscriber, idle) = CreateAdapter(logger, 1000, 1000, 1000);
+        var clock = new FakeTimeProvider();
+        var secondCall = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
         subscriber.ModifyAckDeadlineAsync(
                 Arg.Any<string>(), Arg.Any<IEnumerable<string>>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
-            .Returns(ci => BlockUntilCancelledAsync<bool>(ci.Arg<CancellationToken>()));
+            .Returns(ci =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    clock.Advance(TimeSpan.FromMilliseconds(200));
+                    return Task.FromResult(true);
+                }
+
+                secondCall.TrySetResult();
+                return BlockUntilCancelledAsync<bool>(ci.Arg<CancellationToken>());
+            });
         adapter.ShutdownDrainBudget = TimeSpan.FromMilliseconds(300);
+        adapter.ShutdownTimeProvider = clock;
         using var cts = new CancellationTokenSource();
 
         IAsyncEnumerator<InboundMessage> enumerator = await ReadFirstAsync(adapter, idle, cts.Token);
         await cts.CancelAsync();
 
-        var stopwatch = Stopwatch.StartNew();
-        await enumerator.DisposeAsync().AsTask().WaitAsync(_guard, TestContext.Current.CancellationToken);
-        stopwatch.Stop();
+        Task stop = enumerator.DisposeAsync().AsTask();
+        await secondCall.Task.WaitAsync(_guard, TestContext.Current.CancellationToken);
+        stop.IsCompleted.Should().BeFalse("100 ms of the budget are left");
 
-        stopwatch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(3), "the whole drain shares one budget");
-        await subscriber.Received(1).ModifyAckDeadlineAsync(
+        // The first call used 200 ms, so the second one gets only the rest, not a budget of its own.
+        clock.Advance(TimeSpan.FromMilliseconds(100));
+        await stop.WaitAsync(_guard, TestContext.Current.CancellationToken);
+
+        await subscriber.Received(2).ModifyAckDeadlineAsync(
             Arg.Any<string>(), Arg.Any<IEnumerable<string>>(), Arg.Any<int>(), Arg.Any<CancellationToken>());
         adapter.InFlightRegistry.Count.Should().Be(1);
         logger.Warnings.Should().ContainSingle().Which.Should().Contain("budget");

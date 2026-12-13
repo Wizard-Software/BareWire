@@ -102,10 +102,10 @@ internal sealed partial class AzureServiceBusConsumer : IAsyncDisposable, IAzure
         _consumerId = consumerId;
         _endpointName = endpointName;
         _logger = logger;
-        _shutdownBudget = new AzureServiceBusShutdownBudget(shutdownBudget ?? ShutdownDrainBudget);
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _shutdownBudget = new AzureServiceBusShutdownBudget(shutdownBudget ?? ShutdownDrainBudget, _timeProvider);
         _settlementBudget = settlementBudget ?? AzureServiceBusSettlementDrain.Budget;
         _isCallerProcessing = isCallerProcessing;
-        _timeProvider = timeProvider ?? TimeProvider.System;
         _adapterShutdownToken = adapterShutdownToken;
     }
 

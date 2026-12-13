@@ -36,6 +36,12 @@ internal sealed partial class PubSubTransportAdapter
     internal TimeSpan ShutdownDrainBudget { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
+    /// Gets or sets the clock that measures <see cref="ShutdownDrainBudget"/>. Defaults to the system clock;
+    /// settable for tests only.
+    /// </summary>
+    internal TimeProvider ShutdownTimeProvider { get; set; } = TimeProvider.System;
+
+    /// <summary>
     /// Fixed pause of a pull loop whose endpoint buffer or the shared registry has no free slot. Slots are
     /// freed by settlement, which is fast compared with a pull round trip, so the pause does not back off.
     /// </summary>
@@ -96,7 +102,7 @@ internal sealed partial class PubSubTransportAdapter
         // The polling loop runs on its own token, linked to the consume token, so that disposing the
         // enumerator stops it even when the consume token is never cancelled.
         using var pollingCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        using var shutdownBudget = new PubSubShutdownBudget(ShutdownDrainBudget);
+        using var shutdownBudget = new PubSubShutdownBudget(ShutdownDrainBudget, ShutdownTimeProvider);
 
         string subscriptionNameStr = subscriptionName.ToString();
 
@@ -353,7 +359,8 @@ internal sealed partial class PubSubTransportAdapter
                                 // The rest of the batch goes back in ONE batch call with its own budget: the
                                 // shutdown budget's clock must not start during normal work.
                                 LogRegistryFull(response.ReceivedMessages.Count - messageIndex, subscriptionNameStr);
-                                using var releaseBudget = new PubSubShutdownBudget(ShutdownDrainBudget);
+                                using var releaseBudget =
+                                    new PubSubShutdownBudget(ShutdownDrainBudget, ShutdownTimeProvider);
                                 await PubSubShutdownDrain.ReleaseUnprocessedAsync(
                                     _subscriber!, subscriptionNameStr, response.ReceivedMessages, messageIndex,
                                     releaseBudget, _logger).ConfigureAwait(false);
@@ -398,7 +405,8 @@ internal sealed partial class PubSubTransportAdapter
                                 {
                                     // Normal operation: a fresh budget, so the shutdown clock does not start
                                     // while the consumer is running.
-                                    using var releaseBudget = new PubSubShutdownBudget(ShutdownDrainBudget);
+                                    using var releaseBudget =
+                                        new PubSubShutdownBudget(ShutdownDrainBudget, ShutdownTimeProvider);
                                     await PubSubShutdownDrain.ReleaseUnprocessedAsync(
                                         _subscriber!, subscriptionNameStr, response.ReceivedMessages, messageIndex,
                                         releaseBudget, _logger).ConfigureAwait(false);

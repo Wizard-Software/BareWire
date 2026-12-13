@@ -36,6 +36,12 @@ internal sealed partial class SqsTransportAdapter
     internal TimeSpan ShutdownDrainBudget { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
+    /// Gets or sets the clock that measures <see cref="ShutdownDrainBudget"/>. Defaults to the system clock;
+    /// settable for tests only.
+    /// </summary>
+    internal TimeProvider ShutdownTimeProvider { get; set; } = TimeProvider.System;
+
+    /// <summary>
     /// Fixed pause of a polling loop whose endpoint buffer or the shared registry has no free slot. Slots are
     /// freed by settlement, which is fast compared with long polling, so the pause does not back off.
     /// </summary>
@@ -98,7 +104,7 @@ internal sealed partial class SqsTransportAdapter
         // The polling loop runs on its own token, linked to the consume token, so that disposing the
         // enumerator stops it even when the consume token is never cancelled.
         using var pollingCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        using var shutdownBudget = new SqsShutdownBudget(ShutdownDrainBudget);
+        using var shutdownBudget = new SqsShutdownBudget(ShutdownDrainBudget, ShutdownTimeProvider);
 
         // Messages buffered for this endpoint and not yet handed to the caller. An interlocked counter is used
         // instead of Channel.Reader.Count, which bounded-channel consumers must not depend on.
@@ -357,7 +363,7 @@ internal sealed partial class SqsTransportAdapter
                             // The rest of the batch goes back in ONE batch call (keeps FIFO group order) with
                             // its own budget: the shutdown budget's clock must not start during normal work.
                             LogRegistryFull(receivedMessages.Count - messageIndex, endpointName);
-                            using var releaseBudget = new SqsShutdownBudget(ShutdownDrainBudget);
+                            using var releaseBudget = new SqsShutdownBudget(ShutdownDrainBudget, ShutdownTimeProvider);
                             await SqsShutdownDrain.ReleaseUnprocessedAsync(
                                 _client!, queueUrl, endpointName, receivedMessages, messageIndex,
                                 releaseBudget, _logger).ConfigureAwait(false);
@@ -402,7 +408,8 @@ internal sealed partial class SqsTransportAdapter
                             {
                                 // Normal operation: a fresh budget, so the shutdown clock does not start
                                 // while the consumer is running.
-                                using var releaseBudget = new SqsShutdownBudget(ShutdownDrainBudget);
+                                using var releaseBudget =
+                                    new SqsShutdownBudget(ShutdownDrainBudget, ShutdownTimeProvider);
                                 await SqsShutdownDrain.ReleaseUnprocessedAsync(
                                     _client!, queueUrl, endpointName, receivedMessages, messageIndex,
                                     releaseBudget, _logger).ConfigureAwait(false);
