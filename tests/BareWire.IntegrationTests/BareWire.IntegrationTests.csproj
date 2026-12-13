@@ -16,7 +16,7 @@
     <!-- Security pin: transitive SQLitePCLRaw (EF Sqlite) — GHSA-2m69-gcr7-jv3q (NU1903) -->
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" />
     <!-- Test-only MassTransit interop oracle (B2 — GAP-1/GAP-2).
-         MassTransit 8.5.10 requires RabbitMQ.Client >= 7.2.1, matching the repo pin exactly.
+         MassTransit 8.5.10 requires RabbitMQ.Client >= 7.2.1; these tests prove it works with the newer repo pin.
          NetArchTest scans only src/ — this test-only reference does not affect production boundaries. -->
     <PackageReference Include="MassTransit" />
     <PackageReference Include="MassTransit.RabbitMQ" />

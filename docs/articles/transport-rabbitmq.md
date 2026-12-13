@@ -154,6 +154,11 @@ transport.Host("amqps://broker.internal:5671/", h =>
 });
 ```
 
+The broker certificate must be issued for the host name in the URI. This also applies to an `amqps://`
+URI without a `UseTls` block: the connection then uses the TLS defaults of the RabbitMQ client, which
+verify the certificate chain and the host name, and the bus logs a warning that TLS is not configured
+explicitly. When the certificate carries another name, reissue it or connect with the name it contains.
+
 ## Receive endpoints
 
 Each receive endpoint binds a consumer (or several) to a queue and carries its own concurrency and

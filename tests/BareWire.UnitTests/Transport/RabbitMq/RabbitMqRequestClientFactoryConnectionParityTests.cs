@@ -180,11 +180,11 @@ public sealed class RabbitMqRequestClientFactoryConnectionParityTests
         built.Password.Should().Be(OverridePassword);
     }
 
-    // Documents a known weakness rather than a desired behaviour: with amqps:// and no explicit TLS
-    // configuration, the RabbitMQ client's Uri setter tolerates a certificate name mismatch.
+    // With amqps:// and no explicit TLS configuration the RabbitMQ client's own defaults apply. Since
+    // RabbitMQ.Client 7.3.0 they verify the host name of the broker certificate; earlier versions did not.
     // The test pins that default so a change in the client library becomes visible.
     [Fact]
-    public async Task BuildConnectionFactory_WithAmqpsOnly_ToleratesCertificateNameMismatchKnownWeakness()
+    public async Task BuildConnectionFactory_WithAmqpsOnly_VerifiesCertificateHostName()
     {
         var options = new RabbitMqTransportOptions { ConnectionString = AmqpsUri };
         await using var sut = CreateFactory(options);
@@ -192,9 +192,10 @@ public sealed class RabbitMqRequestClientFactoryConnectionParityTests
         ConnectionFactory built = sut.BuildConnectionFactory();
 
         built.Ssl.Enabled.Should().BeTrue();
+        built.Ssl.ServerName.Should().Be(new Uri(AmqpsUri).Host);
         built.Ssl.AcceptablePolicyErrors.Should().Be(
-            SslPolicyErrors.RemoteCertificateNameMismatch,
-            because: "this pins the client library's lenient default for amqps:// without explicit TLS");
+            SslPolicyErrors.None,
+            because: "a certificate issued for another host must not be accepted");
     }
 
     [Fact]

@@ -115,6 +115,9 @@ namespace BareWire.Abstractions
     {
         System.Threading.Tasks.Task<BareWire.Abstractions.Response<TResponse>> GetResponseAsync<TResponse>(TRequest request, System.Threading.CancellationToken cancellationToken = default)
             where TResponse :  class;
+        [System.Runtime.CompilerServices.OverloadResolutionPriority(-1)]
+        System.Threading.Tasks.Task<BareWire.Abstractions.Response<TResponse>> GetResponseAsync<TResponse>(TRequest request, System.TimeSpan timeout, System.Threading.CancellationToken cancellationToken = default)
+            where TResponse :  class;
     }
     public interface ISendEndpoint
     {

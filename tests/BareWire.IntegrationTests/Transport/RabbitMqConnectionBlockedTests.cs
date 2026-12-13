@@ -1,8 +1,15 @@
 using System.Diagnostics;
 using AwesomeAssertions;
+using BareWire.Abstractions.Exceptions;
+using BareWire.Serialization;
+using BareWire.Serialization.Json;
+using BareWire.Transport.RabbitMQ;
 using BareWire.Transport.RabbitMQ.Internal;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using RabbitMQ.Client;
 using Xunit;
+using SingleDeserializerResolver = BareWire.Serialization.SingleDeserializerResolver;
 
 namespace BareWire.IntegrationTests.Transport;
 
@@ -343,5 +350,62 @@ public sealed class RabbitMqConnectionBlockedTests(AspireFixture fixture, ITestO
             .Which.Message.Should().Contain("low on memory");
         delivered.Should().BeTrue("the batch is published once the alarm is cleared");
         sideAfterUnblock.Should().Be(1u, "the batch is delivered exactly once after the unblock");
+    }
+
+    [Fact(Timeout = 180_000)]
+    public async Task RequestClient_WhenBrokerBlocksItsConnection_EndsEveryRequestAtItsTimeout()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var uri = new Uri(fixture.GetRabbitMqConnectionString());
+        TimeSpan defaultTimeout = TimeSpan.FromSeconds(3);
+        TimeSpan callTimeout = TimeSpan.FromSeconds(2);
+
+        // Far below the 20 s RabbitMQ.Client itself waits for the broker, with room for a slow machine.
+        TimeSpan atMost = TimeSpan.FromSeconds(10);
+
+        var factory = new ConnectionFactory { Uri = uri, AutomaticRecoveryEnabled = false };
+        await using IConnection connection = await factory.CreateConnectionAsync(ct);
+        string vhost = uri.AbsolutePath.TrimStart('/');
+        await using var client = new RabbitMqRequestClient<CbPing>(
+            connection,
+            new SystemTextJsonSerializer(),
+            new SingleDeserializerResolver(new SystemTextJsonRawDeserializer()),
+            NullLogger.Instance,
+            targetExchange: string.Empty,
+            routingKey: $"cb-request-{Guid.NewGuid():N}",
+            defaultTimeout,
+            uri,
+            vhost.Length == 0 ? null : vhost);
+        await client.InitializeAsync(ct);
+
+        await using BrokerMemoryAlarm alarm = await BrokerMemoryAlarm.CreateAsync(
+            fixture.GetRabbitMqConnectionString(), output, ct);
+        await alarm.EnableAsync(ct);
+
+        // The first publish makes the broker block the connection, so its confirm never arrives.
+        long started = Stopwatch.GetTimestamp();
+        Func<Task> waitingForConfirm = () => client.GetResponseAsync<CbEcho>(new CbPing("q1"), ct);
+        (await waitingForConfirm.Should().ThrowAsync<RequestTimeoutException>())
+            .Which.Timeout.Should().Be(defaultTimeout);
+        TimeSpan confirmElapsed = Stopwatch.GetElapsedTime(started);
+
+        // The connection is blocked now, so not even a channel can be opened.
+        started = Stopwatch.GetTimestamp();
+        Func<Task> waitingForChannel = () => client.GetResponseAsync<CbEcho>(new CbPing("q2"), callTimeout, ct);
+        (await waitingForChannel.Should().ThrowAsync<RequestTimeoutException>())
+            .Which.Timeout.Should().Be(callTimeout);
+        TimeSpan openElapsed = Stopwatch.GetElapsedTime(started);
+
+        // A timeout longer than the patience of RabbitMQ.Client: a transport error, not a cancellation.
+        Func<Task> clientGivesUp = () => client.GetResponseAsync<CbEcho>(
+            new CbPing("q3"), TimeSpan.FromSeconds(60), ct);
+        (await clientGivesUp.Should().ThrowAsync<BareWireTransportException>())
+            .Which.Should().NotBeOfType<RequestTimeoutException>();
+
+        output.WriteLine($"Waiting for the confirm: {confirmElapsed}; waiting for the channel: {openElapsed}");
+        confirmElapsed.Should().BeLessThan(atMost);
+        openElapsed.Should().BeLessThan(atMost);
+
+        await alarm.DisableAsync(ct);
     }
 }

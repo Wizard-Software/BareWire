@@ -278,6 +278,37 @@ public sealed class RabbitMqRequestResponseTests(AspireFixture fixture)
     }
 
     [Fact]
+    public async Task GetResponseAsync_WithTimeoutLongerThanDefault_KeepsTheRequestAliveOnTheBroker()
+    {
+        // Arrange — the responder starts long after the default timeout. The request survives in the queue only when
+        // its AMQP expiration follows the timeout of the call.
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(60));
+        await using RabbitMqTransportAdapter adapter = CreateAdapter();
+        await using IConnection requestConnection = await CreateDirectConnectionAsync(cts.Token);
+
+        string queueName = $"rr-longer-{Guid.NewGuid():N}";
+        await DeployQueueAsync(adapter, queueName, cts.Token);
+
+        await using RabbitMqRequestClient<PingRequest> client = await CreateInitializedRequestClientAsync(
+            requestConnection, TimeSpan.FromMilliseconds(200), queueName, cts.Token);
+
+        // Act
+        Task<Response<PingResponse>> pending = client.GetResponseAsync<PingResponse>(
+            new PingRequest(Payload: "patient"), TimeSpan.FromSeconds(30), cts.Token);
+        await Task.Delay(TimeSpan.FromSeconds(1), cts.Token);
+        (CancellationTokenSource responderCts, Task responderTask) =
+            await StartResponderAsync(queueName, cts.Token);
+
+        // Assert
+        (await pending).Message.Echo.Should().Be("patient");
+
+        // Cleanup
+        await responderCts.CancelAsync();
+        await responderTask;
+        responderCts.Dispose();
+    }
+
+    [Fact]
     public async Task GetResponseAsync_CancellationRequested_ThrowsOperationCanceled()
     {
         // Arrange — deploy queue with no responder; cancel immediately

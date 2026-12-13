@@ -158,8 +158,10 @@ Response<OrderStatus> response = await client.GetResponseAsync<OrderStatus>(new 
   response straight to that client in process. A response never occupies queue capacity, does not appear
   in the queue metrics, and is not subject to `SendTimeout`.
 - **Limits.** The default timeout is 30 seconds (`RequestTimeoutException` when it elapses; cancelling
-  the call's token throws `OperationCanceledException`). At most 1000 requests may be pending per
-  client; the next one throws `BareWireTransportException` at once.
+  the call's token throws `OperationCanceledException`). Pass a `TimeSpan` to `GetResponseAsync` to give
+  one request a shorter or longer timeout. The timeout covers the whole call, so it also ends a wait for
+  space in a full target queue. At most 1000 requests may be pending per client; the next one throws
+  `BareWireTransportException` at once.
 - **Request not accepted.** If the transport does not confirm the request — the adapter is closed, the
   target queue stays full for `SendTimeout`, or no queue is bound and `GuaranteedRouting` is on — the
   call throws `BareWireTransportException` immediately instead of waiting for the timeout. An exchange

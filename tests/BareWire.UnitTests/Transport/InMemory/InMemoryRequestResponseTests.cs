@@ -254,6 +254,101 @@ public sealed class InMemoryRequestResponseTests
     }
 
     [Fact]
+    public async Task GetResponseAsync_WithTimeoutShorterThanDefault_ThrowsAfterGivenTimeout()
+    {
+        (ServiceProvider provider, IBus bus) = await StartBusAsync();
+        await using (provider)
+        {
+            await using IRequestClient<SilentRequest> client =
+                await bus.CreateRequestClientAsync<SilentRequest>(TestContext.Current.CancellationToken);
+            TimeSpan timeout = TimeSpan.FromMilliseconds(100);
+
+            Func<Task> act = () => client.GetResponseAsync<PongResponse>(
+                new SilentRequest("x"), timeout, TestContext.Current.CancellationToken);
+
+            RequestTimeoutException thrown = (await act.Should().ThrowAsync<RequestTimeoutException>()).Which;
+            thrown.Timeout.Should().Be(timeout);
+            thrown.TransportName.Should().Be("InMemory");
+            ((InMemoryRequestClient<SilentRequest>)client).PendingCount.Should().Be(0);
+        }
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_WithTimeoutLongerThanDefault_WaitsPastTheDefault()
+    {
+        TimeSpan defaultTimeout = TimeSpan.FromMilliseconds(100);
+        (ServiceProvider provider, _) = await StartBusAsync(
+            decorator: inner => new SlowSendAdapter(inner, defaultTimeout * 4));
+        await using (provider)
+        {
+            await using IRequestClient<PingRequest> client = await NewFactory(provider, defaultTimeout)
+                .CreateRequestClientAsync<PingRequest>(TestContext.Current.CancellationToken);
+
+            Response<PongResponse> response = await client.GetResponseAsync<PongResponse>(
+                new PingRequest("hi"), TimeSpan.FromMinutes(5), TestContext.Current.CancellationToken);
+
+            response.Message.Text.Should().Be("pong:hi");
+        }
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_WhenSendingTakesLongerThanTheDefaultTimeout_ThrowsRequestTimeoutException()
+    {
+        (ServiceProvider provider, _) = await StartBusAsync(
+            decorator: inner => new SlowSendAdapter(inner, TimeSpan.FromMinutes(5)));
+        await using (provider)
+        {
+            await using IRequestClient<PingRequest> client =
+                await NewFactory(provider, TimeSpan.FromMilliseconds(100))
+                    .CreateRequestClientAsync<PingRequest>(TestContext.Current.CancellationToken);
+
+            Func<Task> act = () => client
+                .GetResponseAsync<PongResponse>(new PingRequest("hi"), TestContext.Current.CancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+            await act.Should().ThrowAsync<RequestTimeoutException>();
+            ((InMemoryRequestClient<PingRequest>)client).PendingCount.Should().Be(0);
+        }
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_WithTimeoutAndCallerCancels_ThrowsOperationCanceledWithTheCallersToken()
+    {
+        (ServiceProvider provider, IBus bus) = await StartBusAsync();
+        await using (provider)
+        {
+            await using IRequestClient<SilentRequest> client =
+                await bus.CreateRequestClientAsync<SilentRequest>(TestContext.Current.CancellationToken);
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+
+            Func<Task> act = () => client.GetResponseAsync<PongResponse>(
+                new SilentRequest("x"), TimeSpan.FromMinutes(5), cts.Token);
+
+            (await act.Should().ThrowAsync<OperationCanceledException>()).Which
+                .CancellationToken.Should().Be(cts.Token);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(uint.MaxValue)]
+    public async Task GetResponseAsync_WithInvalidTimeout_ThrowsArgumentOutOfRangeException(long milliseconds)
+    {
+        (ServiceProvider provider, IBus bus) = await StartBusAsync();
+        await using (provider)
+        {
+            await using IRequestClient<PingRequest> client =
+                await bus.CreateRequestClientAsync<PingRequest>(TestContext.Current.CancellationToken);
+
+            Func<Task> act = () => client.GetResponseAsync<PongResponse>(
+                new PingRequest("hi"), TimeSpan.FromMilliseconds(milliseconds), TestContext.Current.CancellationToken);
+
+            await act.Should().ThrowAsync<ArgumentOutOfRangeException>().WithParameterName("timeout");
+        }
+    }
+
+    [Fact]
     public async Task GetResponseAsync_WhenRequestNotAcceptedByTransport_ThrowsTransportExceptionWithoutWaiting()
     {
         (ServiceProvider provider, IBus bus) = await StartBusAsync(t =>
@@ -614,6 +709,35 @@ public sealed class InMemoryRequestResponseTests
                 await disposable.DisposeAsync();
             }
         }
+    }
+
+    // Delays every send, the way a full queue would.
+    private sealed class SlowSendAdapter(ITransportAdapter inner, TimeSpan delay) : ITransportAdapter, IAsyncDisposable
+    {
+        public string TransportName => inner.TransportName;
+
+        public TransportCapabilities Capabilities => inner.Capabilities;
+
+        public async Task<IReadOnlyList<SendResult>> SendBatchAsync(
+            IReadOnlyList<OutboundMessage> messages, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(delay, cancellationToken);
+            return await inner.SendBatchAsync(messages, cancellationToken);
+        }
+
+        public IAsyncEnumerable<InboundMessage> ConsumeAsync(
+            string endpointName, FlowControlOptions flowControl, CancellationToken cancellationToken = default) =>
+            inner.ConsumeAsync(endpointName, flowControl, cancellationToken);
+
+        public Task SettleAsync(
+            SettlementAction action, InboundMessage message, CancellationToken cancellationToken = default) =>
+            inner.SettleAsync(action, message, cancellationToken);
+
+        public Task DeployTopologyAsync(TopologyDeclaration topology, CancellationToken cancellationToken = default) =>
+            inner.DeployTopologyAsync(topology, cancellationToken);
+
+        public ValueTask DisposeAsync() =>
+            inner is IAsyncDisposable disposable ? disposable.DisposeAsync() : ValueTask.CompletedTask;
     }
 }
 

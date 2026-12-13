@@ -19,7 +19,7 @@ namespace BareWire.Transport.InMemory;
 /// <remarks>
 /// <para>
 /// Pending requests are bounded by <see cref="DefaultMaxPendingRequests"/>; beyond that
-/// <see cref="GetResponseAsync{TResponse}"/> throws <see cref="BareWireTransportException"/>.
+/// <c>GetResponseAsync</c> throws <see cref="BareWireTransportException"/>.
 /// </para>
 /// <para>
 /// Neither logs nor exception messages contain correlation values, the reply address or message bodies.
@@ -95,9 +95,27 @@ internal sealed partial class InMemoryRequestClient<TRequest> : IRequestClient<T
     internal int PendingCount => _pending.Count;
 
     /// <inheritdoc />
-    public async Task<Response<TResponse>> GetResponseAsync<TResponse>(
+    public Task<Response<TResponse>> GetResponseAsync<TResponse>(
         TRequest request,
         CancellationToken cancellationToken = default)
+        where TResponse : class
+        => GetResponseCoreAsync<TResponse>(request, _timeout, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<Response<TResponse>> GetResponseAsync<TResponse>(
+        TRequest request,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+        where TResponse : class
+    {
+        RequestTimeoutGuard.ThrowIfInvalid(timeout);
+        return GetResponseCoreAsync<TResponse>(request, timeout, cancellationToken);
+    }
+
+    private async Task<Response<TResponse>> GetResponseCoreAsync<TResponse>(
+        TRequest request,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
         where TResponse : class
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -118,13 +136,18 @@ internal sealed partial class InMemoryRequestClient<TRequest> : IRequestClient<T
         _pending[requestId] = tcs;
         bool consumed = false;
 
+        // One deadline for the whole request: sending it (which may wait for a full queue) and the wait for the reply.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
         try
         {
+            deadline.CancelAfter(timeout);
+
             // DisposeAsync may have swept _pending just before the entry above was inserted; without this
             // re-check the request would wait out the full timeout for a reply that can never arrive.
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-            IReadOnlyList<SendResult> results = await SendRequestAsync(request, requestId, cancellationToken)
+            IReadOnlyList<SendResult> results = await SendRequestAsync(request, requestId, deadline.Token)
                 .ConfigureAwait(false);
 
             if (results.Count != 1 || !results[0].IsConfirmed)
@@ -138,20 +161,7 @@ internal sealed partial class InMemoryRequestClient<TRequest> : IRequestClient<T
                     endpointAddress: null);
             }
 
-            InboundMessage responseMessage;
-            try
-            {
-                responseMessage = await tcs.Task.WaitAsync(_timeout, cancellationToken).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                LogRequestTimedOut(typeof(TRequest).Name);
-                throw new RequestTimeoutException(
-                    requestType: typeof(TRequest),
-                    timeout: _timeout,
-                    destinationAddress: null,
-                    transportName: TransportName);
-            }
+            InboundMessage responseMessage = await tcs.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
 
             consumed = true;
             using (responseMessage)
@@ -165,6 +175,20 @@ internal sealed partial class InMemoryRequestClient<TRequest> : IRequestClient<T
 
                 return new Response<TResponse>(messageId, responseMessage.Headers, deserialized);
             }
+        }
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+        {
+            // Report the caller's token, not the internal one.
+            throw new OperationCanceledException(ex.Message, ex, cancellationToken);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            LogRequestTimedOut(typeof(TRequest).Name);
+            throw new RequestTimeoutException(
+                requestType: typeof(TRequest),
+                timeout: timeout,
+                destinationAddress: null,
+                transportName: TransportName);
         }
         finally
         {

@@ -189,7 +189,7 @@ public sealed class RabbitMqTransportAdapterConnectionFactoryCharacterizationTes
     }
 
     [Fact]
-    public async Task EnsureConnectedAsync_WithAmqpsSchemeWithoutTlsConfig_FactorySslEnabledByUriSchemeWithRelaxedNameCheck()
+    public async Task EnsureConnectedAsync_WithAmqpsSchemeWithoutTlsConfig_FactorySslEnabledByUriSchemeWithStrictNameCheck()
     {
         // Arrange
         var options = new RabbitMqTransportOptions
@@ -201,11 +201,11 @@ public sealed class RabbitMqTransportAdapterConnectionFactoryCharacterizationTes
         ConnectionFactory factory = await CaptureFactoryAsync(options);
 
         // Assert
-        // Characterization: known relaxed default. The library's Uri setter enables TLS for amqps and tolerates a
-        // host name mismatch; the adapter only logs a warning that wrongly suggests TLS is off.
+        // The library's Uri setter enables TLS for amqps. Since RabbitMQ.Client 7.3.0 it also verifies the host
+        // name of the broker certificate; earlier versions accepted a certificate issued for any host.
         factory.Ssl.Enabled.Should().BeTrue();
         factory.Ssl.ServerName.Should().Be("broker.example");
-        factory.Ssl.AcceptablePolicyErrors.Should().Be(SslPolicyErrors.RemoteCertificateNameMismatch);
+        factory.Ssl.AcceptablePolicyErrors.Should().Be(SslPolicyErrors.None);
     }
 
     [Fact]

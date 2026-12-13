@@ -345,7 +345,7 @@ public sealed class RabbitMqConsumerChannelShutdownTests
     [Fact]
     public async Task HandleChannelShutdownAsync_PeerAccessRefused_TreatedAsTerminal()
     {
-        // Arrange — RabbitMQ.Client 7.2.1 does not recover a connection closed by the peer with 403.
+        // Arrange — RabbitMQ.Client 7.3.0 does not recover a connection closed by the peer with 403.
         IChannel channel = CreateChannel();
         Channel<InboundMessage> inbound = Channel.CreateBounded<InboundMessage>(8);
         RabbitMqConsumer consumer = CreateConsumer(channel, inbound);

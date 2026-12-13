@@ -101,6 +101,28 @@ app.MapPost("/validate-order", async (
 });
 ```
 
+### Setting a Timeout
+
+A request waits at most 30 seconds by default. Pass a `TimeSpan` to give one request its own limit,
+shorter or longer than the default:
+
+```csharp
+var response = await client.GetResponseAsync<OrderValidationResult>(
+    new ValidateOrder(orderId, items, totalAmount),
+    TimeSpan.FromSeconds(5),
+    ct);
+```
+
+- The limit covers the whole call: sending the request and waiting for the response. This is also true
+  for the default limit.
+- When the time is up, the call throws `RequestTimeoutException`. Cancelling the token throws
+  `OperationCanceledException`, so the two cases stay apart.
+- The timeout must be greater than zero. `Timeout.InfiniteTimeSpan` is not accepted.
+- On RabbitMQ the request also expires in the broker queue after the same time, so a responder that
+  comes back later does not process a request nobody waits for.
+- The token passed to `CreateRequestClientAsync` covers only the creation of the client. To cancel a
+  request, pass a token to `GetResponseAsync`.
+
 ### Responding
 
 The consumer calls `context.RespondAsync()`:
