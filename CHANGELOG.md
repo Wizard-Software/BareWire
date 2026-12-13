@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-13
+
 ### Added
 
+- Delayed redelivery (second-level retry): `UseDelayedRedelivery` on a receive endpoint, or on the consumer of an endpoint with a single consumer, sends a message that failed all its in-process retries back to the endpoint after a longer delay, level by level, instead of dead-lettering it at once. `Intervals` sets the levels (1 to 20, required), `Handle<TException>()` and `Ignore<TException>()` choose the failures, and `FullRetryEachCycle()` repeats the full in-process retry on every cycle instead of a single attempt. Delivery is at-least-once. Supported on RabbitMQ and the in-memory transport; on the other transports it is rejected with `BareWireConfigurationException`
+- RabbitMQ transport: `DeclareDelayedRedelivery` in the topology declares one durable quorum level queue per interval (`{queue}.delayed-redelivery.{interval}`), optionally limited with `MaxLength` / `MaxLengthBytes`. No scheduler or broker plugin is needed. The original message is acknowledged only after the broker has confirmed its copy; the wait is bounded by `DelayedRedeliveryConfirmTimeout` (5 s by default, at most 60 s)
+- In-memory transport: delayed redelivery holds the copy in process memory, so it is lost on restart. A pending copy keeps its slot of `QueueCapacity`, and at most 1024 copies are pending per transport
+- Outbox: on an endpoint with delayed redelivery, a redelivered copy that meets an active inbox claim of the same message is deferred, at most 10 times per level, instead of being acknowledged
 - Request client: `IRequestClient<T>.GetResponseAsync<TResponse>(request, timeout, cancellationToken)` sets the time limit of a single request, shorter or longer than the default 30 s, without a `CancellationTokenSource` in the caller's code. It throws `RequestTimeoutException` when the time is up and `OperationCanceledException` when the token is cancelled. On RabbitMQ the request message expires in the broker after the same time. Existing implementations of the interface keep compiling. ([#96](https://github.com/Wizard-Software/BareWire/issues/96))
 - Docs: a Delayed Redelivery article covering configuration, level queue limits, delivery guarantees, the inbox and endpoints with several consumers, transport support and operator checks.
 - Docs: an Experimental Diagnostics page, the target of the help link of experimental diagnostics such as `BWEXP0043`.
@@ -20,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- RabbitMQ transport: consuming and publishing now use separate connections (`BareWire-consume` and `BareWire-publish`), so acknowledgements keep flowing while the broker blocks publishing. **Behavior change:** each bus holds two broker connections instead of one; check the connection limits of the broker and of the user
 - RabbitMQ and in-memory request clients: the request timeout (also the default 30 s) now covers the whole `GetResponseAsync` call, including sending the request. **Behavior change:** the time used to start only after the request was sent, so a call could last longer than its timeout; now it ends at the timeout with `RequestTimeoutException` ([#96](https://github.com/Wizard-Software/BareWire/issues/96))
 - RabbitMQ transport: `RabbitMQ.Client` is upgraded from 7.2.1 to 7.3.0, which is also the new minimum version of `BareWire.Transport.RabbitMQ`. **Behavior change:** a connection with an `amqps://` URI and no TLS configuration now verifies that the broker certificate is issued for the host name in the URI; before, a trusted certificate issued for any host was accepted (GHSA-7xr9-fg47-hh5x). If such a connection now fails, reissue the certificate or use the host name it contains. Connections configured with `UseTls`, `ConfigureTls` or `SslOptions` keep their own settings. The warning logged for such a URI now says that TLS is used with the client's defaults
 - RabbitMQ transport: `PublishAsync<T>` now throws `BareWireConfigurationException` right away when no exchange is configured for the message type (no `BW-Exchange` header, no `MapExchange<T>` mapping and no `DefaultExchange`). The message names the type and the ways to fix it. **Behavior change:** such a publish used to complete, and the message was lost later in the background with only log entries. A consumer that publishes an unmapped type now fails, so its message is retried or dead-lettered instead of being acknowledged. ([#94](https://github.com/Wizard-Software/BareWire/issues/94))
@@ -341,7 +348,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Enhanced unit tests for service collection extensions and pipeline components
 
-[Unreleased]: https://github.com/Wizard-Software/BareWire/compare/v3.1.0...HEAD
+[Unreleased]: https://github.com/Wizard-Software/BareWire/compare/v3.2.0...HEAD
+[3.2.0]: https://github.com/Wizard-Software/BareWire/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/Wizard-Software/BareWire/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/Wizard-Software/BareWire/compare/v2.0.4...v3.0.0
 [2.0.4]: https://github.com/Wizard-Software/BareWire/compare/v2.0.3...v2.0.4
