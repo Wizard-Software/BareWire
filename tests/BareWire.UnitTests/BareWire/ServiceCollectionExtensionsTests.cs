@@ -241,6 +241,21 @@ public sealed class ServiceCollectionExtensionsTests
     }
 
     [Fact]
+    public void AddBareWire_WhenPublishFlowControlLimitIsZero_ResolvingTheBusThrowsConfigurationException()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddBareWireJsonSerializer();
+        services.AddSingleton(new PublishFlowControlOptions { MaxPendingBytes = 0 });
+        services.AddBareWire(_ => { });
+        using var provider = services.BuildServiceProvider();
+
+        var act = () => provider.GetRequiredService<IBusControl>();
+
+        act.Should().Throw<BareWireConfigurationException>().WithMessage("*MaxPendingBytes*greater than zero*");
+    }
+
+    [Fact]
     public void AddBareWire_WhenNoPublishFlowControlOptions_RegistersDefault()
     {
         var services = new ServiceCollection();

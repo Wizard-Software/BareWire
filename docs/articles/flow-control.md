@@ -37,9 +37,14 @@ Limits the number of messages waiting to be sent. When the publish buffer is ful
 ```csharp
 builder.Services.AddSingleton(new PublishFlowControlOptions
 {
-    MaxPendingPublishes = 500
+    MaxPendingPublishes = 500,
+    MaxPendingBytes = 16 * 1024 * 1024  // 16 MiB; the default is 256 MiB
 });
 ```
+
+Both limits must be greater than zero; the bus fails to start with a `BareWireConfigurationException`
+otherwise. `MaxPendingBytes` applies to the default `FullMode = Wait`. A single message larger than
+`MaxPendingBytes` is not rejected: it waits until no other message is pending and is then sent.
 
 ## Health Alerts
 

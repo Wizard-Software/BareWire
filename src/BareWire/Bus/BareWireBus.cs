@@ -8,6 +8,7 @@ using BareWire.Abstractions.Observability;
 using BareWire.Abstractions.Routing;
 using BareWire.Abstractions.Serialization;
 using BareWire.Abstractions.Transport;
+using BareWire.Configuration;
 using BareWire.FlowControl;
 using BareWire.Pipeline;
 using BareWire.Routing;
@@ -110,6 +111,7 @@ internal sealed partial class BareWireBus : IBus
         _pipeline = pipeline ?? throw new ArgumentNullException(nameof(pipeline));
         _flowController = flowController ?? throw new ArgumentNullException(nameof(flowController));
         _publishFlowControl = publishFlowControl ?? throw new ArgumentNullException(nameof(publishFlowControl));
+        ConfigurationValidator.ValidatePublishFlowControl(publishFlowControl);
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(instrumentation);
 
@@ -700,7 +702,9 @@ internal sealed partial class BareWireBus : IBus
     /// Waits asynchronously until the byte budget allows the given payload length.
     /// Only applies backpressure when <see cref="BoundedChannelFullMode.Wait"/> is configured.
     /// Uses a semaphore as a signal — released by the publisher loop after each batch is sent.
-    /// There is an intentional soft-cap: up to one additional message may slip through per cycle.
+    /// The budget is a soft limit. A message larger than the whole budget passes once nothing else is pending,
+    /// otherwise it would wait forever. The check and the reservation are separate steps, so publishers that check
+    /// at the same moment can pass together.
     /// </summary>
     /// <returns>
     /// <see langword="true"/> when the publisher had to wait and is still counted in
@@ -709,16 +713,13 @@ internal sealed partial class BareWireBus : IBus
     /// </returns>
     private async ValueTask<bool> WaitForByteBudgetAsync(long bodyLength, CancellationToken cancellationToken)
     {
-        if (_publishFlowControl.FullMode != BoundedChannelFullMode.Wait
-            || Interlocked.Read(ref _pendingBytes) + bodyLength <= _publishFlowControl.MaxPendingBytes)
-        {
+        if (_publishFlowControl.FullMode != BoundedChannelFullMode.Wait || FitsByteBudget(bodyLength))
             return false;
-        }
 
         Interlocked.Increment(ref _byteBudgetWaiterCount);
         try
         {
-            while (Interlocked.Read(ref _pendingBytes) + bodyLength > _publishFlowControl.MaxPendingBytes)
+            while (!FitsByteBudget(bodyLength))
             {
                 await _bytesSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
 
@@ -739,6 +740,12 @@ internal sealed partial class BareWireBus : IBus
         }
 
         return true;
+    }
+
+    private bool FitsByteBudget(long bodyLength)
+    {
+        long pendingBytes = Interlocked.Read(ref _pendingBytes);
+        return pendingBytes == 0 || pendingBytes + bodyLength <= _publishFlowControl.MaxPendingBytes;
     }
 
     // Called once the message is in the channel or in the blocked-writer queue, or the write failed.

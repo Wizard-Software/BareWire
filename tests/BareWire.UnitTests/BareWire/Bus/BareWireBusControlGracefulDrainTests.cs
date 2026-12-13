@@ -610,6 +610,26 @@ public sealed class BareWireBusControlGracefulDrainTests
     }
 
     [Fact]
+    public async Task StopAsync_MessageLargerThanTheByteBudgetIsWaiting_IsSentAndDoesNotUseUpTheDrainTimeout()
+    {
+        TaskCompletionSource transportReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        RecordingTransportAdapter transport = new() { OnSend = _ => transportReady.Task };
+        Harness h = CreateControl(new BusShutdownOptions { DrainTimeout = TimeSpan.FromSeconds(60) },
+            transport: transport, publishFlowControl: new PublishFlowControlOptions { MaxPendingBytes = 3 });
+        await h.Control.StartAsync();
+        await PublishFourBytesAsync(h.Control, "PublishRaw", 0).WaitAsync(s_limit); // held by the transport
+        Task waiting = PublishFourBytesAsync(h.Control, "PublishRaw", 1);
+        waiting.IsCompleted.Should().BeFalse("another message is still pending");
+
+        Task stopping = h.Control.StopAsync();
+        transportReady.SetResult();
+
+        await stopping.WaitAsync(s_limit); // far below DrainTimeout
+        await waiting.WaitAsync(s_limit);
+        transport.SentIds.Should().Equal(0, 1);
+    }
+
+    [Fact]
     public async Task StopAsync_PublisherGaveUpOnTheByteBudget_DoesNotWaitForIt()
     {
         TaskCompletionSource transportReady = new(TaskCreationOptions.RunContinuationsAsynchronously);

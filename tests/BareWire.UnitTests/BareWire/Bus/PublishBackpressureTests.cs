@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Threading.Channels;
 using AwesomeAssertions;
 using BareWire.Abstractions;
+using BareWire.Abstractions.Exceptions;
 using BareWire.Abstractions.Observability;
 using BareWire.Abstractions.Serialization;
 using BareWire.Abstractions.Transport;
@@ -95,11 +96,13 @@ public sealed class PublishBackpressureTests
     [Fact]
     public async Task PublishAsync_ByteLimitExceeded_ActivatesBackpressure()
     {
-        // Arrange: 1-byte limit, Wait mode. 10-byte payload exceeds limit → blocks → cancelled.
-        var (bus, _) = CreateBus(maxPendingBytes: 1, fullMode: BoundedChannelFullMode.Wait);
+        // Arrange: Wait mode, publisher NOT started. The first message uses the whole limit, the second one blocks
+        // and is cancelled.
+        var (bus, _) = CreateBus(maxPendingBytes: 10, fullMode: BoundedChannelFullMode.Wait);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
         byte[] payload = new byte[10];
+        await bus.PublishRawAsync(payload, "application/octet-stream", CancellationToken.None);
 
         Func<Task> blockedCall = () => bus.PublishRawAsync(payload, "application/octet-stream", cts.Token);
 
@@ -632,6 +635,75 @@ public sealed class PublishBackpressureTests
         BatchSizes(adapter)[0].Should().Be(64);
         BatchSizes(adapter).Sum().Should().Be(writes);
         await bus.DisposeAsync();
+    }
+
+    // ── Byte budget ──────────────────────────────────────────────────────────
+
+    private static readonly TimeSpan s_limit = TimeSpan.FromSeconds(5);
+
+    private static Task PublishBytesAsync(BareWireBus bus, int count) =>
+        bus.PublishRawAsync(new byte[count], "application/octet-stream", CancellationToken.None);
+
+    [Theory]
+    [InlineData("Publish")]
+    [InlineData("PublishRaw")]
+    [InlineData("SendRaw")]
+    [InlineData("Send")]
+    public async Task WritePath_MessageLargerThanMaxPendingBytes_IsSent(string path)
+    {
+        var (bus, adapter) = CreateBus(maxPendingBytes: 2, fullMode: BoundedChannelFullMode.Wait, payloadBytes: 3);
+        bus.StartPublishing();
+
+        for (int i = 0; i < 3; i++)
+            await WriteOnceAsync(bus, path).WaitAsync(s_limit, TestContext.Current.CancellationToken);
+
+        await bus.DisposeAsync();
+        SentCount(adapter).Should().Be(3);
+        bus.PendingBytes.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_MessageLargerThanMaxPendingBytes_WaitsUntilNothingElseIsPending()
+    {
+        var (bus, adapter) = CreateBus(maxPendingBytes: 10, fullMode: BoundedChannelFullMode.Wait);
+        await PublishBytesAsync(bus, 1); // loop not started: stays pending
+        Task oversized = PublishBytesAsync(bus, 11);
+        oversized.IsCompleted.Should().BeFalse("another message is still pending");
+
+        bus.StartPublishing();
+        await oversized.WaitAsync(s_limit, TestContext.Current.CancellationToken);
+
+        await bus.DisposeAsync();
+        BatchSizes(adapter).Should().Equal(1, 1);
+    }
+
+    [Fact]
+    public async Task PublishRawAsync_WaitingBehindAMessageLargerThanMaxPendingBytes_IsSent()
+    {
+        var (bus, adapter) = CreateBus(maxPendingBytes: 10, fullMode: BoundedChannelFullMode.Wait);
+        await PublishBytesAsync(bus, 10); // loop not started: uses the whole budget
+        Task[] waiting = [PublishBytesAsync(bus, 11), PublishBytesAsync(bus, 1)];
+        waiting.Should().OnlyContain(static t => !t.IsCompleted);
+
+        bus.StartPublishing();
+        await Task.WhenAll(waiting).WaitAsync(s_limit, TestContext.Current.CancellationToken);
+
+        await bus.DisposeAsync();
+        SentCount(adapter).Should().Be(3);
+    }
+
+    [Theory]
+    [InlineData(0, 1, "MaxPendingPublishes")]
+    [InlineData(-1, 1, "MaxPendingPublishes")]
+    [InlineData(1, 0, "MaxPendingBytes")]
+    [InlineData(1, -1, "MaxPendingBytes")]
+    public void Constructor_LimitNotPositive_ThrowsConfigurationException(
+        int maxPendingPublishes, long maxPendingBytes, string option)
+    {
+        Action act = () => CreateBus(maxPendingPublishes, maxPendingBytes);
+
+        act.Should().Throw<BareWireConfigurationException>()
+            .Which.OptionName.Should().Be($"PublishFlowControlOptions.{option}");
     }
 
     [Theory]
