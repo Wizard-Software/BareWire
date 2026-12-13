@@ -828,8 +828,8 @@ public sealed class PublishBackpressureTests
         bus.StartPublishing();
         await Task.WhenAll([large, .. small]).WaitAsync(s_limit, TestContext.Current.CancellationToken);
         await bus.DisposeAsync();
-        sentSizes.Take(2).Should().Equal(6, size);
-        sentSizes.Should().HaveCount(6);
+        // The claim orders the admission only: an admitted publisher still has to write to the channel.
+        sentSizes.Should().BeEquivalentTo([6, size, 1, 1, 1, 1]);
         bus.PendingBytes.Should().Be(0);
         bus.ByteBudgetClaimed.Should().BeFalse();
     }

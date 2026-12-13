@@ -205,6 +205,22 @@ public sealed class BareWireBusTests
             => output.Write(Payload);
     }
 
+    // The cheapest of three rounds: the runtime sometimes allocates a few KB once on the measuring thread. Anything the
+    // calls themselves allocate shows up in every round.
+    private static long AllocatedBytesPerCall(Action<int> makeCalls)
+    {
+        const int callsPerRound = 300;
+        long lowest = long.MaxValue;
+        for (int round = 0; round < 3; round++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            makeCalls(callsPerRound);
+            lowest = Math.Min(lowest, (GC.GetAllocatedBytesForCurrentThread() - before) / callsPerRound);
+        }
+
+        return lowest;
+    }
+
     private static void SendSynchronously(
         ISendEndpoint endpoint, ReadOnlyMemory<byte> payload, string contentType, int count)
     {
@@ -393,12 +409,10 @@ public sealed class BareWireBusTests
         holder[0] = new OutboundMessage("orders", headers, payload, contentType);
         long outboundMessageBytes = GC.GetAllocatedBytesForCurrentThread() - referenceBefore;
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        SendSynchronously(endpoint, payload, contentType, 900);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long bytesPerSend = AllocatedBytesPerCall(calls => SendSynchronously(endpoint, payload, contentType, calls));
 
         outboundMessageBytes.Should().BePositive();
-        ((after - before) / 900).Should().BeLessThanOrEqualTo(outboundMessageBytes,
+        bytesPerSend.Should().BeLessThanOrEqualTo(outboundMessageBytes,
             "the byte budget, pending accounting, health check and RecordPublish add no allocation per send");
         await bus.DisposeAsync();
     }
@@ -420,13 +434,12 @@ public sealed class BareWireBusTests
         holder[0] = new OutboundMessage("", headers, payload, contentType);
         long outboundMessageBytes = GC.GetAllocatedBytesForCurrentThread() - referenceBefore;
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        PublishRawSynchronously(bus, payload, contentType, 900);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long bytesPerPublish = AllocatedBytesPerCall(
+            calls => PublishRawSynchronously(bus, payload, contentType, calls));
 
         outboundMessageBytes.Should().BePositive();
-        ((after - before) / 900).Should().BeLessThanOrEqualTo(outboundMessageBytes,
-            "the byte budget, pending accounting and RecordPublish add no allocation per raw publish");
+        bytesPerPublish.Should().BeLessThanOrEqualTo(outboundMessageBytes,
+            "the byte budget, pending accounting, health check and RecordPublish add no allocation per raw publish");
         await bus.DisposeAsync();
     }
 
@@ -442,20 +455,18 @@ public sealed class BareWireBusTests
 
         SendTypedSynchronously(endpoint, message, 1_100);
 
-        var sink = new OutboundMessage[900];
-        long referenceBefore = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < sink.Length; i++)
+        var sink = new OutboundMessage[1];
+        long referenceBytesPerSend = AllocatedBytesPerCall(calls =>
         {
-            sink[i] = MessagePipeline.ProcessOutboundAsync(message, serializer, "orders", headers: null);
-        }
-        long referenceBytesPerSend = (GC.GetAllocatedBytesForCurrentThread() - referenceBefore) / sink.Length;
-
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        SendTypedSynchronously(endpoint, message, 900);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < calls; i++)
+            {
+                sink[0] = MessagePipeline.ProcessOutboundAsync(message, serializer, "orders", headers: null);
+            }
+        });
+        long bytesPerSend = AllocatedBytesPerCall(calls => SendTypedSynchronously(endpoint, message, calls));
 
         referenceBytesPerSend.Should().BePositive();
-        ((after - before) / 900).Should().BeLessThanOrEqualTo(referenceBytesPerSend,
+        bytesPerSend.Should().BeLessThanOrEqualTo(referenceBytesPerSend,
             "the byte budget, pending accounting, health check and RecordPublish add no allocation per typed send");
         await bus.DisposeAsync();
     }
