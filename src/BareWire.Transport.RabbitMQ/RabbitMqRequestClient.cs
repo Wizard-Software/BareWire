@@ -615,7 +615,7 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             // Confirmed publish only: a returned (unroutable) publish throws above and is not counted.
-            _instrumentation?.RecordPublish(_publishMetricsEndpoint, typeof(TRequest).Name, length);
+            RecordRequestPublished(_publishMetricsEndpoint, length);
         }
         catch (PublishException ex) when (ex.IsReturn)
         {
@@ -630,10 +630,39 @@ internal sealed partial class RabbitMqRequestClient<TRequest> : IRequestClient<T
         }
         finally
         {
-            activity?.Dispose();
+            StopActivity(activity);
             ArrayPool<byte>.Shared.Return(rentedBuffer);
         }
     }
+
+    // The request is already sent: failing metrics must not fail it while the responder is handling it.
+    private void RecordRequestPublished(string endpoint, int bodyLength)
+    {
+        try
+        {
+            _instrumentation?.RecordPublish(endpoint, typeof(TRequest).Name, bodyLength);
+        }
+        catch (Exception ex)
+        {
+            LogTelemetryFailed(ex.GetType().Name);
+        }
+    }
+
+    private void StopActivity(Activity? activity)
+    {
+        try
+        {
+            activity?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            LogTelemetryFailed(ex.GetType().Name);
+        }
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "Recording telemetry of a request failed with {ExceptionType}; the request is not affected.")]
+    private partial void LogTelemetryFailed(string exceptionType);
 
     [LoggerMessage(Level = LogLevel.Information,
         Message = "RabbitMQ request client response queue ready: '{QueueName}'.")]

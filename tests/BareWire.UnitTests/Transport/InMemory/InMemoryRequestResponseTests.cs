@@ -17,6 +17,7 @@ using BareWire.Testing;
 using BareWire.Transport.InMemory;
 using BareWire.Transport.InMemory.Configuration;
 using BareWire.Transport.InMemory.Internal;
+using BareWire.UnitTests.Core.Bus;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -118,6 +119,34 @@ public sealed class InMemoryRequestResponseTests
             }
 
             instrumentation.Received(1).RecordPublish("ping", nameof(PingRequest), Arg.Is<int>(static n => n > 0));
+        }
+    }
+
+    [Theory]
+    [InlineData("Published")]
+    [InlineData("StopActivity")]
+    public async Task GetResponseAsync_TelemetryThrowsAfterTheRequestWasSent_ReturnsTheResponse(string failOn)
+    {
+        (ServiceProvider provider, _) = await StartBusAsync();
+        await using (provider)
+        {
+            var client = new InMemoryRequestClient<PingRequest>(
+                provider.GetRequiredService<ITransportAdapter>(),
+                provider.GetRequiredService<InMemoryReplyRegistry>(),
+                provider.GetRequiredService<ISerializerResolver>().Resolve<PingRequest>(),
+                provider.GetRequiredService<IDeserializerResolver>(),
+                provider.GetRequiredService<ILoggerFactory>().CreateLogger("test"),
+                targetExchange: string.Empty,
+                routingKey: "ping",
+                timeout: TimeSpan.FromSeconds(30),
+                instrumentation: new FailingInstrumentation(failOn));
+            await using (client)
+            {
+                Response<PongResponse> response = await client.GetResponseAsync<PongResponse>(
+                    new PingRequest("hi"), TestContext.Current.CancellationToken);
+
+                response.Should().NotBeNull();
+            }
         }
     }
 

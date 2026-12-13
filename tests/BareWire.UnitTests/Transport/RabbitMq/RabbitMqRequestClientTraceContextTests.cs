@@ -9,6 +9,7 @@ using BareWire.Abstractions.Transport;
 using BareWire.Interop.MassTransit;
 using BareWire.Observability;
 using BareWire.Transport.RabbitMQ;
+using BareWire.UnitTests.Core.Bus;
 using BareWire.UnitTests.Observability;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -238,6 +239,23 @@ public sealed class RabbitMqRequestClientTraceContextTests : IDisposable
             .Count(static c => c.GetMethodInfo().Name == nameof(IBareWireInstrumentation.RecordPublish))
             .Should().Be(1);
         instrumentation.DidNotReceiveWithAnyArgs().RecordPublishPending(default!, default);
+        await client.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData("Published")]
+    [InlineData("StopActivity")]
+    public async Task GetResponseAsync_TelemetryThrowsAfterTheRequestWasSent_ReturnsTheResponse(string failOn)
+    {
+        var captured = new List<BasicProperties>();
+        var client = CreateClient(captured, SubstituteSerializer(), new FailingInstrumentation(failOn));
+        await client.InitializeAsync(TestContext.Current.CancellationToken);
+
+        var response = await client.GetResponseAsync<TestResponse>(
+            new TestRequest("a"), TestContext.Current.CancellationToken);
+
+        response.Should().NotBeNull();
+        captured.Should().ContainSingle();
         await client.DisposeAsync();
     }
 
