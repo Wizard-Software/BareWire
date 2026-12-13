@@ -478,7 +478,7 @@ internal sealed class RabbitMqConsumer : AsyncDefaultBasicConsumer
     }
 
     /// <summary>
-    /// Ends the wait for recovery: after recovery RabbitMQ.Client 7.2.1 re-registers this very consumer object
+    /// Ends the wait for recovery: after recovery RabbitMQ.Client 7.3.0 re-registers this very consumer object
     /// (<c>basic.consume</c> with the recorded consumer), so the broker's <c>consume-ok</c> arrives here. When the
     /// consumer cannot be re-registered (for example its queue is gone) no <c>consume-ok</c> arrives and the wait
     /// goes on until <see cref="RecoveryHealthTimeout"/> reports it.
@@ -571,7 +571,7 @@ internal sealed class RabbitMqConsumer : AsyncDefaultBasicConsumer
 
     /// <summary>
     /// Decides whether RabbitMQ.Client will recover the channel after this shutdown. The connection rule is a copy
-    /// of the one in <c>AutorecoveringConnection</c> (RabbitMQ.Client 7.2.1): nothing is recovered after an
+    /// of the one in <c>AutorecoveringConnection</c> (RabbitMQ.Client 7.3.0): nothing is recovered after an
     /// application-initiated close, nor after the peer closed the connection with <c>ACCESS_REFUSED</c> (403);
     /// every other close of a connection that is no longer open is recovered. A channel closed on its own while
     /// the connection stays open is never recovered. Revisit when the client is upgraded.

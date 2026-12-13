@@ -312,7 +312,8 @@ internal sealed partial class RabbitMqRequestClientFactory : IRequestClientFacto
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Request client connection URI uses 'amqps://' but no TLS configuration was provided via " +
-                  "ConfigureTls or SslOptions. The connection may fail if the broker requires TLS. " +
+                  "ConfigureTls or SslOptions. TLS is used with the client's defaults: the broker certificate must be " +
+                  "trusted and match the host name. " +
                   "Call ConfigureTls on RabbitMqTransportOptions to configure TLS explicitly.")]
     private partial void LogAmqpsWithoutTlsConfig();
 

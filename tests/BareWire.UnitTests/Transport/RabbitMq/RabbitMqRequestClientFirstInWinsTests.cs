@@ -140,7 +140,7 @@ public sealed class RabbitMqRequestClientFirstInWinsTests
     /// REGRESSION GUARD: verifies that <c>InitializeAsync</c> creates the response channel with
     /// <c>ConsumerDispatchConcurrency == 1</c>, set EXPLICITLY as a named constructor argument
     /// (task 14.9, Enforcement C2, ADR-027). This test does NOT go through a RED phase because the
-    /// RabbitMQ.Client 7.2.1 constructor default is already <c>1</c> — the assertion guards against
+    /// RabbitMQ.Client 7.3.0 constructor default is already <c>1</c> — the assertion guards against
     /// a future regression where the explicit argument is removed AND the library default changes.
     /// </summary>
     [Fact]

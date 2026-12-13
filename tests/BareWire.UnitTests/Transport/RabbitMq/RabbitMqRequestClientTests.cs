@@ -911,7 +911,7 @@ public sealed class RabbitMqRequestClientTests
 
         // Configure BasicPublishAsync to throw PublishException with IsReturn=true,
         // simulating the broker returning the unroutable message (no responder bound).
-        // PublishException(ulong publishSequenceNumber, bool isReturn) is a public ctor in 7.2.1.
+        // PublishException(ulong publishSequenceNumber, bool isReturn) is a public ctor in 7.3.0.
         // publishSequenceNumber must be >= 1 (the ctor validates != 0).
 #pragma warning disable CA2012 // NSubstitute fluent setup — ValueTask intentionally not awaited here
         publishChannel
