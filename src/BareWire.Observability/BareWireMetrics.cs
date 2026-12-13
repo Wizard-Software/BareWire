@@ -66,7 +66,7 @@ internal sealed class BareWireMetrics : IDisposable
         _publishRejected = _meter.CreateCounter<long>(
             "barewire.publish.rejected",
             unit: null,
-            description: "Number of publish operations rejected due to full outgoing channel");
+            description: "Number of messages discarded by a full outgoing channel or not confirmed by the transport");
 
         _publishIntercepted = _meter.CreateCounter<long>(
             "barewire.publish.intercepted",

@@ -125,7 +125,9 @@ public sealed class RabbitMqMissingExchangeTests
         // Assert
         fixture.Published.Select(p => p.MessageId).Should()
             .Equal(Fixture.WithId(1)["message-id"], Fixture.WithId(2)["message-id"]);
-        fixture.BusLog.Entries.Should().NotContain(e => e.Level >= LogLevel.Warning);
+        fixture.BusLog.Entries.Should().NotContain(e => e.Level == LogLevel.Warning, "nothing was retried");
+        fixture.BusLog.Entries.Should().ContainSingle(e => e.Level == LogLevel.Error)
+            .Which.Message.Should().Contain("1 message(s)", "only the message without an exchange is lost");
     }
 
     [Fact]

@@ -791,7 +791,8 @@ public sealed class BareWireBusTests
     // Characterizes the direct (fire-and-forget) publish-path contract for guaranteed-routing:
     // when SendBatchAsync returns normally with IsConfirmed:false (the broker accepted but could not
     // route the message — what RabbitMQ guaranteed-routing surfaces), the publisher loop treats the
-    // batch as handled and ADVANCES. It does NOT retry on a negative confirm and does NOT surface an
+    // batch as handled and ADVANCES. It does NOT retry such a permanent rejection (a result marked as
+    // retryable is covered by BareWireBusUnconfirmedPublishTests) and does NOT surface an
     // error to the PublishAsync caller — the caller never receives a SendResult on this path. The
     // fail-closed behavior of guaranteed routing is realized by SendResult consumers (the outbox
     // dispatcher), not by this fire-and-forget path. Guard: if the loop is ever changed to retry or

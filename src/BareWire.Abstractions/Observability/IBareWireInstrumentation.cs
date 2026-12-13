@@ -144,6 +144,7 @@ public interface IBareWireInstrumentation
     /// Called when the outgoing channel of the bus discards a message because it is full under a drop mode of
     /// <c>PublishFlowControlOptions.FullMode</c>: <c>DropWrite</c> discards the message being written,
     /// <c>DropNewest</c> the newest buffered message and <c>DropOldest</c> the oldest buffered message.
+    /// Also called, once per message, when the transport did not confirm a message and the bus will not send it again.
     /// </summary>
     /// <param name="endpoint">
     /// The routing key of the discarded message (an empty string for <c>PublishRawAsync</c>). For a response
@@ -154,7 +155,8 @@ public interface IBareWireInstrumentation
     /// Under <c>DropWrite</c>, the type the write path reports to <see cref="RecordPublish"/>: the CLR type name,
     /// or <c>raw</c> for raw payloads. Under <c>DropNewest</c> and <c>DropOldest</c>, the value of the
     /// <c>BW-MessageType</c> header of the discarded message, or <c>unknown</c> when it has none (raw publishes and
-    /// messages sent through <c>ISendEndpoint</c>).
+    /// messages sent through <c>ISendEndpoint</c>). The header value is also used for a message the transport did not
+    /// confirm.
     /// </param>
     void RecordPublishRejected(string endpoint, string messageType);
 

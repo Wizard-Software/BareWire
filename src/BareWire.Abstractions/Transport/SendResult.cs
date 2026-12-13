@@ -12,4 +12,10 @@ namespace BareWire.Abstractions.Transport;
 /// The transport-specific delivery tag assigned to this send operation.
 /// Zero when the transport does not support publisher confirms.
 /// </param>
-public readonly record struct SendResult(bool IsConfirmed, ulong DeliveryTag);
+public readonly record struct SendResult(bool IsConfirmed, ulong DeliveryTag)
+{
+    // Set by a transport on an unconfirmed message that may succeed when it is sent again, for example after a broker
+    // nack. A permanent rejection (no exchange, no route) must leave it false: the publisher loop of the bus waits
+    // between the attempts, so a pointless retry delays every other publish.
+    internal bool IsRetryable { get; init; }
+}

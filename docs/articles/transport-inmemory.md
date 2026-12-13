@@ -250,15 +250,17 @@ false`) and counted in `barewire.inmemory.messages.rejected` with `reason=queue_
 
 **Who sees a rejection.** `IBus.PublishAsync` is fire-and-forget: the caller never receives the send
 result and the bus does not retry it, so on that path a rejection is visible only in logs and metrics.
+The bus logs one `Error` per batch, message type and routing key, and counts every rejected message in
+`barewire.publish.rejected`, next to the transport's own metric below.
 The transactional [outbox](outbox.md) dispatcher does inspect the result and retries a rejected message
 until the transport admits it — see [Outbox and Inbox](#outbox-and-inbox).
 
-**Not every rejection is logged.** The `Warning` (when a latch opens) and the matching `Information`
-(when it closes, with the number of rejected copies) are written only for latch episodes. When a
-consumer is slow but still active, the queue does not latch: surplus copies sent with `PublishAsync`
-are dropped with no log entry at all. They show up only as `barewire.inmemory.messages.rejected`
-with `reason=queue_full` and the `queue` tag, and as a `Degraded` queue in the health check. Watch
-that metric.
+**The transport does not log every rejection.** Its `Warning` (when a latch opens) and the matching
+`Information` (when it closes, with the number of rejected copies) are written only for latch episodes.
+When a consumer is slow but still active, the queue does not latch: for surplus copies sent with
+`PublishAsync` there is only the `Error` of the bus. In the transport they show up only as
+`barewire.inmemory.messages.rejected` with `reason=queue_full` and the `queue` tag, and as a `Degraded`
+queue in the health check. Watch that metric.
 
 ## Sizing
 

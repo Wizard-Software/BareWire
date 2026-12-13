@@ -17,7 +17,7 @@ namespace BareWire.Transport.RabbitMQ;
 
 internal sealed partial class RabbitMqTransportAdapter
     : ITransportAdapter, IConsumerChannelManager, IDurableParkSettlement, ITransportHealthSource,
-      IDelayedRedeliveryTransport, IPublishDestinationValidator, IAsyncDisposable
+      IDelayedRedeliveryTransport, IPublishDestinationValidator, IOrderedRetryTransport, IAsyncDisposable
 {
     private readonly RabbitMqTransportOptions _options;
     private readonly TimeProvider _timeProvider;
@@ -164,9 +164,21 @@ internal sealed partial class RabbitMqTransportAdapter
     /// The mapping-epoch memoization fields are read/written here without synchronization and rely
     /// on that contract.
     /// </remarks>
-    public async Task<IReadOnlyList<SendResult>> SendBatchAsync(
+    public Task<IReadOnlyList<SendResult>> SendBatchAsync(
         IReadOnlyList<OutboundMessage> messages,
         CancellationToken cancellationToken = default)
+        => SendBatchCoreAsync(messages, stopAtNack: false, cancellationToken);
+
+    /// <remarks>Same single-writer contract as <see cref="SendBatchAsync"/>.</remarks>
+    Task<IReadOnlyList<SendResult>> IOrderedRetryTransport.SendBatchUntilRefusedAsync(
+        IReadOnlyList<OutboundMessage> messages,
+        CancellationToken cancellationToken)
+        => SendBatchCoreAsync(messages, stopAtNack: true, cancellationToken);
+
+    private async Task<IReadOnlyList<SendResult>> SendBatchCoreAsync(
+        IReadOnlyList<OutboundMessage> messages,
+        bool stopAtNack,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(messages);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -318,8 +330,21 @@ internal sealed partial class RabbitMqTransportAdapter
                     }
                     catch (PublishException)
                     {
-                        // Broker sent a Nack — message was not durably stored. Continue the batch.
-                        results[next] = new SendResult(IsConfirmed: false, DeliveryTag: deliveryTag);
+                        // Broker sent a Nack — message was not durably stored. A nack is often transient (a full
+                        // queue with reject-publish, a queue leader change), so it is worth a retry.
+                        results[next] = new SendResult(IsConfirmed: false, DeliveryTag: deliveryTag)
+                        {
+                            IsRetryable = true,
+                        };
+
+                        if (stopAtNack)
+                        {
+                            // Each publish awaits its confirm, so nothing after this message was sent yet. Hold it
+                            // back: sent now, it would overtake the message the caller is going to retry.
+                            results.AsSpan(next + 1).Fill(
+                                new SendResult(IsConfirmed: false, DeliveryTag: 0) { IsRetryable = true });
+                            break;
+                        }
                     }
                     catch (Exception ex) when (IsCausedByPublishBlock(ex, gate, blockCountBefore, cancellationToken))
                     {
