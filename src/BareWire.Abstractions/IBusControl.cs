@@ -22,6 +22,13 @@ public interface IBusControl : IBus
     /// Stops the bus gracefully, waiting for in-flight messages to complete before
     /// closing transport connections.
     /// </summary>
+    /// <remarks>
+    /// Running handlers have until <paramref name="cancellationToken"/> is cancelled, or 10 seconds (the
+    /// <c>DrainTimeout</c> of the in-memory transport) when it cannot be cancelled. The bus then closes: a publish
+    /// such a handler is blocked in fails, and its message is given back to the transport for another delivery.
+    /// A handler that still runs 5 seconds later is left behind with its message unsettled, so the broker can deliver
+    /// the message again while that handler is still running.
+    /// </remarks>
     /// <param name="cancellationToken">A token to force an immediate (non-graceful) stop.</param>
     /// <returns>A <see cref="Task"/> that completes when the bus has fully stopped.</returns>
     Task StopAsync(CancellationToken cancellationToken = default);

@@ -206,6 +206,9 @@ internal sealed partial class BareWireBus : IBus
     /// </summary>
     internal const string ResponseEndpointTag = "(reply)";
 
+    /// <summary>Gets whether the bus is closed: every publish fails from now on.</summary>
+    internal bool IsClosed => _disposed;
+
     /// <summary>Test-only read of the body bytes currently counted against <c>MaxPendingBytes</c>.</summary>
     internal long PendingBytes => Interlocked.Read(ref _pendingBytes);
 

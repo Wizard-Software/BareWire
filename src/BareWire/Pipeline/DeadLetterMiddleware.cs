@@ -7,11 +7,14 @@ internal sealed class DeadLetterMiddleware : IMessageMiddleware
 {
     private readonly Func<MessageContext, Exception, Task> _onDeadLetter;
     private readonly ILogger<DeadLetterMiddleware> _logger;
+    private readonly Func<bool>? _isBusClosed;
 
     internal DeadLetterMiddleware(
         Func<MessageContext, Exception, Task> onDeadLetter,
-        ILogger<DeadLetterMiddleware> logger)
+        ILogger<DeadLetterMiddleware> logger,
+        Func<bool>? isBusClosed = null)
     {
+        _isBusClosed = isBusClosed;
         _onDeadLetter = onDeadLetter ?? throw new ArgumentNullException(nameof(onDeadLetter));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
@@ -28,6 +31,11 @@ internal sealed class DeadLetterMiddleware : IMessageMiddleware
         catch (OperationCanceledException)
         {
             // Propagate cancellation — do not dead-letter on shutdown
+            throw;
+        }
+        catch (Exception) when (context.CancellationToken.IsCancellationRequested && _isBusClosed?.Invoke() == true)
+        {
+            // The stop closed the bus under the consumer: the runner gives the message back, it is not dead-lettered.
             throw;
         }
         catch (Exception ex)

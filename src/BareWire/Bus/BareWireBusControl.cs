@@ -34,6 +34,7 @@ internal sealed partial class BareWireBusControl : IBusControl
     private readonly ILoggerFactory _loggerFactory;
     private readonly IReadOnlyList<ISagaMessageDispatcher> _sagaDispatchers;
     private readonly TimeSpan _drainTimeout;
+    private readonly TimeSpan _interruptedHandlerGrace;
     private readonly IReadOnlyList<IDelayedRedeliveryIntervalConstraint> _delayedRedeliveryConstraints;
     private readonly IReadOnlyList<IMessageMiddleware> _configuredMiddleware;
 
@@ -81,7 +82,9 @@ internal sealed partial class BareWireBusControl : IBusControl
         _instrumentation = instrumentation ?? throw new ArgumentNullException(nameof(instrumentation));
         _loggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
         _sagaDispatchers = sagaDispatchers ?? [];
-        _drainTimeout = (shutdownOptions ?? new BusShutdownOptions()).DrainTimeout;
+        shutdownOptions ??= new BusShutdownOptions();
+        _drainTimeout = shutdownOptions.DrainTimeout;
+        _interruptedHandlerGrace = shutdownOptions.InterruptedHandlerGrace;
 
         // The null -> [] default exists for tests that construct the control directly. The DI factory always
         // passes the registered constraints, so a production bus never runs with the constraints silently dropped.
@@ -241,7 +244,8 @@ internal sealed partial class BareWireBusControl : IBusControl
                 _loggerFactory,
                 mtDeserializer,
                 delayedRedeliveryPolicy: delayedRedeliveryPolicies[index],
-                configuredMiddleware: _configuredMiddleware);
+                configuredMiddleware: _configuredMiddleware,
+                isBusClosed: () => _bus.IsClosed);
 
             _consumeTasks.Add(Task.Run(() => runner.RunAsync(consumeToken), CancellationToken.None));
         }
@@ -278,22 +282,31 @@ internal sealed partial class BareWireBusControl : IBusControl
         // Cancel consume loops.
         if (_consumeCts is not null)
         {
-            await _consumeCts.CancelAsync().ConfigureAwait(false);
+            CancellationTokenSource consumeCts = _consumeCts;
+            await consumeCts.CancelAsync().ConfigureAwait(false);
 
-            try
+            // A handler that ignores its token may be blocked in a publish that only closing the bus can end, so the
+            // wait needs a limit: the caller's token, or DrainTimeout when that token cannot be cancelled.
+            Task consumersEnded = WaitForConsumersAsync([.. _consumeTasks]);
+            TimeSpan handlerLimit = cancellationToken.CanBeCanceled ? Timeout.InfiniteTimeSpan : _drainTimeout;
+            bool ended = await EndsWithinAsync(consumersEnded, handlerLimit, cancellationToken).ConfigureAwait(false);
+
+            if (!ended)
             {
-                await Task.WhenAll(_consumeTasks).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected during graceful shutdown.
-            }
-            catch (Exception ex)
-            {
-                LogConsumeShutdownError(_logger, ex);
+                LogHandlersInterrupted(_logger, _bus.BusId);
+                await _bus.DisposeAsync().ConfigureAwait(false);
+
+                // The blocked publishes have failed: let their handlers end and give the messages back.
+                ended = await EndsWithinAsync(consumersEnded, _interruptedHandlerGrace, CancellationToken.None)
+                    .ConfigureAwait(false);
+                if (!ended)
+                    LogHandlersAbandoned(_logger, _bus.BusId, _interruptedHandlerGrace.TotalMilliseconds);
             }
 
-            _consumeCts.Dispose();
+            // A handler that still runs keeps using the token, so its source is then left to the garbage collector.
+            if (ended)
+                consumeCts.Dispose();
+
             _consumeCts = null;
             _consumeTasks.Clear();
         }
@@ -301,6 +314,36 @@ internal sealed partial class BareWireBusControl : IBusControl
         await _bus.DisposeAsync().ConfigureAwait(false);
 
         LogBusStopped(_logger, _bus.BusId);
+    }
+
+    // Completes once every consumer loop has ended. Never throws, so it may be left behind unobserved.
+    private async Task WaitForConsumersAsync(Task[] consumeTasks)
+    {
+        try
+        {
+            await Task.WhenAll(consumeTasks).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected during graceful shutdown.
+        }
+        catch (Exception ex)
+        {
+            LogConsumeShutdownError(_logger, ex);
+        }
+    }
+
+    private static async Task<bool> EndsWithinAsync(Task task, TimeSpan limit, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await task.WaitAsync(limit, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            return task.IsCompleted;
+        }
     }
 
     /// <summary>
@@ -627,6 +670,16 @@ internal sealed partial class BareWireBusControl : IBusControl
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Error during consume loop shutdown.")]
     private static partial void LogConsumeShutdownError(ILogger logger, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "BareWire bus {BusId} closes while a handler is still running: the time limit of the stop was " +
+                  "reached. Publishes of that handler fail and its message is given back to the transport.")]
+    private static partial void LogHandlersInterrupted(ILogger logger, Guid busId);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "BareWire bus {BusId} stops without waiting any longer for a handler that did not end within " +
+                  "{GraceMs:F0} ms after the bus was closed. Its message stays unsettled.")]
+    private static partial void LogHandlersAbandoned(ILogger logger, Guid busId, double graceMs);
 
     [LoggerMessage(Level = LogLevel.Information,
         Message = "BareWire bus {BusId} draining in-flight messages before stopping consumers (limit {DrainTimeoutMs} ms).")]

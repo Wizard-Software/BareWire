@@ -37,6 +37,10 @@ internal sealed partial class ReceiveEndpointRunner
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly FlowController _flowController;
     private readonly GuardedInstrumentation _instrumentation;
+
+    // True once the stop has closed the bus under a running handler. Its publishes then fail through no fault of the
+    // message.
+    private readonly Func<bool> _isBusClosed;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
     private readonly ConsumerInvokerFactory.InvokerDelegate[] _invokers;
@@ -186,8 +190,10 @@ internal sealed partial class ReceiveEndpointRunner
         IMessageDeserializer? massTransitEnvelopeDeserializer = null,
         TimeProvider? timeProvider = null,
         DelayedRedeliveryPolicy? delayedRedeliveryPolicy = null,
-        IReadOnlyList<IMessageMiddleware>? configuredMiddleware = null)
+        IReadOnlyList<IMessageMiddleware>? configuredMiddleware = null,
+        Func<bool>? isBusClosed = null)
     {
+        _isBusClosed = isBusClosed ?? (static () => false);
         _configuredMiddleware = configuredMiddleware is { Count: > 0 } ? [.. configuredMiddleware] : [];
         _timeProvider = timeProvider ?? TimeProvider.System;
         _binding = binding;
@@ -324,7 +330,8 @@ internal sealed partial class ReceiveEndpointRunner
             // DeadLetterMiddleware logs the error; re-throws so ReceiveEndpointRunner NACKs.
             middlewares.Add(new DeadLetterMiddleware(
                 onDeadLetter: static (_, _) => Task.CompletedTask,
-                new NonThrowingLogger<DeadLetterMiddleware>(loggerFactory.CreateLogger<DeadLetterMiddleware>())));
+                new NonThrowingLogger<DeadLetterMiddleware>(loggerFactory.CreateLogger<DeadLetterMiddleware>()),
+                _isBusClosed));
 
             _staticChain = new MiddlewareChain(middlewares);
         }
@@ -947,6 +954,12 @@ internal sealed partial class ReceiveEndpointRunner
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            action = SettlementAction.Requeue;
+        }
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested && _isBusClosed())
+        {
+            // Not Nack: that would dead-letter the message, or lose it without a dead-letter exchange.
+            LogConsumerInterruptedByStop(_binding.EndpointName, message.MessageId, ex.GetType().Name);
             action = SettlementAction.Requeue;
         }
         catch (Exception ex)
@@ -2253,6 +2266,11 @@ internal sealed partial class ReceiveEndpointRunner
     [LoggerMessage(Level = LogLevel.Error,
         Message = "Error processing message {MessageId} on endpoint '{EndpointName}'.")]
     private partial void LogConsumerError(string endpointName, string messageId, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "The stop of the bus interrupted the handler of message {MessageId} on endpoint '{EndpointName}' " +
+                  "({ExceptionType}); the message is given back to the transport.")]
+    private partial void LogConsumerInterruptedByStop(string endpointName, string messageId, string exceptionType);
 
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Stopping the consume activity of message {MessageId} (correlation {CorrelationId}) on endpoint " +
