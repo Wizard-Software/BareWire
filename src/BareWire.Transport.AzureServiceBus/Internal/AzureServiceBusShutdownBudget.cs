@@ -5,7 +5,7 @@ namespace BareWire.Transport.AzureServiceBus.Internal;
 /// it still holds. The clock starts on the first <see cref="Token"/> access, so a consumer that never
 /// has anything to hand back never starts it.
 /// </summary>
-internal sealed class AzureServiceBusShutdownBudget(TimeSpan total) : IDisposable
+internal sealed class AzureServiceBusShutdownBudget(TimeSpan total, TimeProvider timeProvider) : IDisposable
 {
     private readonly Lock _gate = new();
     private CancellationTokenSource? _cts;
@@ -18,7 +18,7 @@ internal sealed class AzureServiceBusShutdownBudget(TimeSpan total) : IDisposabl
             // The loop task and the stop path can ask for the token concurrently.
             lock (_gate)
             {
-                return (_cts ??= new CancellationTokenSource(total)).Token;
+                return (_cts ??= new CancellationTokenSource(total, timeProvider)).Token;
             }
         }
     }

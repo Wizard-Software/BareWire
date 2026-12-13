@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Threading.Channels;
 using Azure.Messaging.ServiceBus;
 using AwesomeAssertions;
@@ -37,10 +36,12 @@ public sealed class AzureServiceBusConsumerShutdownTests
         Channel<InboundMessage> channel,
         string consumerId = "c1",
         TimeSpan? budget = null,
-        CapturingLogger? logger = null)
+        CapturingLogger? logger = null,
+        TimeProvider? timeProvider = null)
     {
         var consumer = new AzureServiceBusConsumer(
-            receiver, channel, registry, consumerId, QueueName, logger ?? new CapturingLogger(), budget);
+            receiver, channel, registry, consumerId, QueueName, logger ?? new CapturingLogger(), budget,
+            timeProvider: timeProvider);
         registry.Register(consumerId, consumer);
         return consumer;
     }
@@ -257,27 +258,36 @@ public sealed class AzureServiceBusConsumerShutdownTests
     {
         // Arrange — Abandon never returns on its own.
         ServiceBusReceiver receiver = Substitute.For<ServiceBusReceiver>();
+        var abandonStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clock = new FakeTimeProvider();
         receiver
             .AbandonMessageAsync(
                 Arg.Any<ServiceBusReceivedMessage>(),
                 Arg.Any<IDictionary<string, object>>(),
                 Arg.Any<CancellationToken>())
-            .Returns(call => Task.Delay(Timeout.Infinite, call.ArgAt<CancellationToken>(2)));
+            .Returns(call =>
+            {
+                abandonStarted.TrySetResult();
+                return Task.Delay(Timeout.Infinite, call.ArgAt<CancellationToken>(2));
+            });
         ProgramReceive(receiver, [Batch("m", 8)]);
         var registry = new AzureServiceBusConsumerRegistry();
         Channel<InboundMessage> channel = NewChannel();
         var logger = new CapturingLogger();
-        var consumer = NewConsumer(receiver, registry, channel, budget: TimeSpan.FromMilliseconds(300), logger: logger);
+        var consumer = NewConsumer(receiver, registry, channel, budget: TimeSpan.FromMilliseconds(300), logger: logger,
+            timeProvider: clock);
         consumer.StartLoop(CancellationToken.None);
         (await PollAsync(() => channel.Reader.Count == 8, Guard)).Should().BeTrue();
 
         // Act
-        var stopwatch = Stopwatch.StartNew();
-        await consumer.StopAsync().WaitAsync(Guard, TestContext.Current.CancellationToken);
-        stopwatch.Stop();
+        Task stop = consumer.StopAsync();
+        await abandonStarted.Task.WaitAsync(Guard, TestContext.Current.CancellationToken);
+        clock.Advance(TimeSpan.FromMilliseconds(299));
+        stop.IsCompleted.Should().BeFalse("1 ms of the budget is left");
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        await stop.WaitAsync(Guard, TestContext.Current.CancellationToken);
 
         // Assert — one shared budget for the whole drain, not one per call.
-        stopwatch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(3));
         registry.InFlightCount("c1").Should().Be(0);
         await receiver.Received(1).CloseAsync(Arg.Any<CancellationToken>());
         logger.Warnings.Should().ContainSingle(w => w.Contains("budget exhausted", StringComparison.Ordinal));

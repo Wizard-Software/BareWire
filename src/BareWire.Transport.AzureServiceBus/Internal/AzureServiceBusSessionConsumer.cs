@@ -139,11 +139,11 @@ internal sealed partial class AzureServiceBusSessionConsumer : IAsyncDisposable,
         _flowControl = flowControl;
         _logger = logger;
 
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _shutdownBudget = new AzureServiceBusShutdownBudget(
-            shutdownBudget ?? AzureServiceBusConsumer.ShutdownDrainBudget);
+            shutdownBudget ?? AzureServiceBusConsumer.ShutdownDrainBudget, _timeProvider);
         _settlementBudget = settlementBudget ?? AzureServiceBusSettlementDrain.Budget;
         _isCallerProcessing = flowControl.IsCallerProcessing;
-        _timeProvider = timeProvider ?? TimeProvider.System;
         _adapterShutdownToken = adapterShutdownToken;
         _acceptGate = new SemaphoreSlim(options.MaxConcurrentSessions, options.MaxConcurrentSessions);
     }
